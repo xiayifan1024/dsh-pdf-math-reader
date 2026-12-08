@@ -198,7 +198,6 @@ function isFootnote(paragraph) {
 
 function looksLikeSectionHeading(text) {
   const value = normalize(text)
-  if (/^\d+(?:\.\d+)*[\s.)、]+\S/.test(value)) return true
   return SECTION_NAMES.test(value.replace(/^\d+(?:\.\d+)*[\s.)、]+/, '').replace(/[.:：]$/, ''))
 }
 
@@ -207,11 +206,15 @@ function isHeadingParagraph(paragraph, bodySize) {
   if (text === '' || text.length > 150) return false
   if ((paragraph.lines?.length ?? 1) > 3) return false
   if (headingLabel(text) !== null || keywordLabel(text) !== null) return true
-  if (/^\d+(?:\.\d+)*[\s.)、]+\S/.test(text)) return true
-  if (SECTION_NAMES.test(text.replace(/^\d+(?:\.\d+)*[\s.)、]+/, '').replace(/[.:：]$/, ''))) {
-    return true
-  }
-  return paragraph.height >= bodySize * 1.16 && /^[\p{Lu}\u4e00-\u9fff]/u.test(text)
+  if (looksLikeSectionHeading(text)) return true
+  if (/[.!?。！？;；]$/.test(text)) return false
+  if (!/^(?:\d+(?:\.\d+)*[.)、]?\s+)?[\p{Lu}\p{Script=Han}]/u.test(text)) return false
+  if (paragraph.boldRatio !== undefined && paragraph.boldRatio >= 0.8) return true
+  if (paragraph.boldRatio !== undefined && paragraph.height < bodySize * 1.24) return false
+  return (
+    /^\d+(?:\.\d+)*[.)、]?\s/.test(text) ||
+    paragraph.height >= bodySize * (paragraph.boldRatio === undefined ? 1.16 : 1.24)
+  )
 }
 
 function looksLikeAffiliation(text) {
@@ -701,8 +704,7 @@ function sectionStop(paragraph, bodySize) {
   if (paragraph.height < bodySize * 0.86) return true
   // Section titles do not have to be set larger than body text. A numbered
   // "1 Introduction" at body size is still a hard stop for the abstract.
-  if (looksLikeSectionHeading(paragraph.text)) return true
-  return isHeadingParagraph(paragraph, bodySize) && paragraph.height >= bodySize * 1.06
+  return isHeadingParagraph(paragraph, bodySize)
 }
 
 function findAbstractBody(paragraphs, abstract, bodySize) {
@@ -962,7 +964,7 @@ export function composeReading(model) {
         units.push({
           id: block.translationId,
           text: paragraph.text,
-          translateText: paragraph.translateText || paragraph.text,
+          translateText: paragraph.emphasizedText ?? (paragraph.translateText || paragraph.text),
           placeholders: paragraph.placeholders ?? [],
           block,
           kind: 'paragraph',

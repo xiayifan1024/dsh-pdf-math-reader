@@ -4708,8 +4708,20 @@ var PdfMathReaderPlugin = (() => {
     if (area <= 0) return 0;
     return intersectionArea(left, right) / area;
   }
+  function iou(left, right) {
+    const intersection = intersectionArea(left, right);
+    const union = boxArea(left) + boxArea(right) - intersection;
+    return union <= 0 ? 0 : intersection / union;
+  }
   function atomBox(atom) {
     return [atom.x, atom.top, atom.endX, atom.bottom];
+  }
+  function atomInCrop(atom, crop) {
+    const box = atomBox(atom);
+    const area = boxArea(box);
+    const x = (box[0] + box[2]) / 2;
+    const y = (box[1] + box[3]) / 2;
+    return atom.text.trim() !== "" && area > 0 && x >= crop[0] && x <= crop[2] && y >= crop[1] && y <= crop[3] && intersectionArea(box, crop) >= area * 0.5;
   }
   function dominantFont(atoms) {
     const counts = /* @__PURE__ */ new Map();
@@ -5056,18 +5068,38 @@ var PdfMathReaderPlugin = (() => {
         Math.max(raw[1], raw[3])
       ];
       if (box[2] - box[0] < 2 || box[3] - box[1] < 2) continue;
+      const exact = entry.exact === true;
       const items = atoms.filter((atom) => {
+        if (exact) return atomInCrop(atom, box);
         if (atom.text.trim() === "") return false;
-        const atomArea = boxArea(atomBox(atom));
-        if (atomArea <= 0) return false;
-        if (intersectionArea(box, atomBox(atom)) < atomArea * 0.45) return false;
-        const centerX = (atom.x + atom.endX) / 2;
-        const centerY = (atom.top + atom.bottom) / 2;
-        return centerX >= box[0] && centerX <= box[2] && centerY >= box[1] && centerY <= box[3] || intersectionArea(box, atomBox(atom)) >= atomArea * 0.45;
+        const bounds = atomBox(atom);
+        const area = boxArea(bounds);
+        return area > 0 && intersectionArea(box, bounds) >= area * 0.45;
       });
       if (items.length === 0) continue;
-      output = output.filter((equation) => overlapRatio(box, equation.box) <= 0.25);
       const numbers = items.filter((atom) => isEquationNumber(atom.text));
+      if (exact) {
+        let replaced;
+        let best = 0.25;
+        for (const equation of output) {
+          if (equation.detectionSource === "manual") continue;
+          const match = iou(entry.replaces ?? box, equation.box);
+          if (match <= best) continue;
+          best = match;
+          replaced = equation;
+        }
+        output = output.filter((equation) => equation !== replaced);
+        output.push({
+          items,
+          box,
+          manualBbox: box,
+          exact,
+          equationNumbers: numbers.length > 0 ? numbers : replaced?.equationNumbers,
+          detectionSource: "manual"
+        });
+        continue;
+      }
+      output = output.filter((equation) => overlapRatio(box, equation.box) <= 0.25);
       let expanded = unionBox([box, ...items.map(atomBox)]);
       if (numbers.length === 0) {
         const centerY = (box[1] + box[3]) / 2;
@@ -5083,6 +5115,7 @@ var PdfMathReaderPlugin = (() => {
       output.push({
         items,
         box: expanded,
+        manualBbox: box,
         equationNumbers: numbers,
         detectionSource: "manual"
       });
@@ -5139,13 +5172,14 @@ var PdfMathReaderPlugin = (() => {
       const sorted = [...equation.items].sort((left, right) => left.index - right.index);
       const number = equation.equationNumbers?.[0]?.text ?? null;
       const padding = Math.max(1.2, bodySize * 0.18);
-      const bbox = expandBox(equation.box, padding, pageWidth, pageHeight);
+      const bbox = equation.exact ? equation.box : expandBox(equation.box, padding, pageWidth, pageHeight);
       const content = sorted.filter((atom) => !isEquationNumber(atom.text));
-      const imageBbox = content.length === 0 ? bbox : expandBox(unionBox(content.map(atomBox)), padding, pageWidth, pageHeight);
+      const imageBbox = equation.exact || content.length === 0 ? bbox : expandBox(unionBox(content.map(atomBox)), padding, pageWidth, pageHeight);
       return {
         items: sorted,
         bbox,
         imageBbox,
+        manualBbox: equation.manualBbox,
         equationNumber: number === null ? null : number,
         detectionSource: equation.detectionSource ?? "automatic",
         sourceItemIds: [
@@ -6000,44 +6034,49 @@ var PdfMathReaderPlugin = (() => {
       );
       if (items.length === 0) continue;
       if (captionRows.has(textRow) || captionOf(textRow.text) !== null) continue;
+      const remaining = items.filter((atom) => {
+        const index = areas.findIndex(
+          (region) => region.source === "manual" && atomInCrop(atom, region.bbox)
+        );
+        if (index < 0) return true;
+        owners[index].push(atom);
+        return false;
+      });
       let best = -1;
       let bestRatio = 0;
+      let bestItems = [];
       for (let index = 0; index < areas.length; index += 1) {
+        if (areas[index].source === "manual" || remaining.length === 0) continue;
         const region = areas[index].bbox;
-        const left = region[0] - marginX;
-        const right = region[2] + marginX;
-        let inside = 0;
-        for (const atom of items) {
+        const inside = remaining.filter((atom) => {
           const box = atomBox(atom);
-          const centerX = (box[0] + box[2]) / 2;
+          const horizontalOverlap = Math.min(box[2], region[2]) - Math.max(box[0], region[0]);
+          if (horizontalOverlap <= 0 || box[0] < region[0] - marginX || box[2] > region[2] + marginX) {
+            return false;
+          }
           const centerY = (box[1] + box[3]) / 2;
-          const coverage = intersectionArea(box, [left, region[1], right, region[3]]) / boxArea(box);
-          const centerInside = centerX >= left && centerX <= right && centerY >= region[1] && centerY <= region[3];
           const verticalGap = Math.max(
             0,
             region[1] - box[3],
             box[1] - region[3]
           );
-          const horizontalOverlap = Math.min(box[2], right) - Math.max(box[0], left);
-          const alignedAboveOrBelow = verticalGap <= marginY && horizontalOverlap >= (box[2] - box[0]) * 0.5;
-          if (coverage >= 0.5 || centerInside || alignedAboveOrBelow) {
-            inside += 1;
-          }
-        }
-        const ratio = inside / items.length;
+          return horizontalOverlap >= (box[2] - box[0]) * 0.5 && (centerY >= region[1] && centerY <= region[3] || verticalGap <= marginY);
+        });
+        const ratio = inside.length / remaining.length;
         if (ratio > bestRatio) {
           bestRatio = ratio;
           best = index;
+          bestItems = inside;
         }
       }
-      if (best >= 0 && bestRatio >= row) owners[best].push(...items);
+      if (best >= 0 && bestRatio >= row) owners[best].push(...bestItems);
     }
     for (let index = 0; index < areas.length; index += 1) {
       const region = areas[index];
       const kind = region.kind === "table" ? "table" : "figure";
       const labels = labelLines(owners[index], bodySize);
       const kept = labels.filter((line) => captionOf(line.text) === null);
-      const bbox = unionBox([region.bbox, ...kept.map((line) => line.bbox)]);
+      const bbox = region.source === "manual" ? region.bbox : unionBox([region.bbox, ...kept.map((line) => line.bbox)]);
       const caption = region.caption ?? findCaption(rows, bbox, kind === "table" ? TABLE_CAPTION_RE : FIGURE_CAPTION_RE);
       figures.push({
         bbox,
@@ -6135,6 +6174,63 @@ var PdfMathReaderPlugin = (() => {
     });
   }
 
+  // src/emphasis.js
+  var BOLD_FONT = /bold|(?:black|heavy|demi|[a-z]bd)(?:italic|oblique|it|mt|\d)*$|^(?:cmbx|cmbsy|cmb\d|cmssbx|lmbx|nimbusrom.*-medi)/i;
+  var BOLD_TAG = /<\/?b>/g;
+  function fontIsBold(style) {
+    if (typeof style?.pdfFontName !== "string") return void 0;
+    const name = style.pdfFontName.replace(/^[A-Z]{6}\+/, "");
+    return style.pdfFontBold === true || BOLD_FONT.test(name);
+  }
+  function normalizeBoldRanges(rawText, text, ranges) {
+    if (ranges.length === 0) return [];
+    const raw = rawText.replace(/[\t\u00a0]/g, " ");
+    const normalized = [];
+    let rawIndex = 0;
+    let rangeIndex = 0;
+    for (let index = 0; index < text.length; index += 1) {
+      rawIndex = raw.indexOf(text[index], rawIndex);
+      if (rawIndex < 0) return [];
+      while (ranges[rangeIndex]?.end <= rawIndex) rangeIndex += 1;
+      if (ranges[rangeIndex]?.start <= rawIndex && /\S/.test(text[index])) {
+        const previous = normalized.at(-1);
+        if (previous !== void 0 && text.slice(previous.end, index).trim() === "") {
+          previous.end = index + 1;
+        } else {
+          normalized.push({ start: index, end: index + 1 });
+        }
+      }
+      rawIndex += 1;
+    }
+    return normalized;
+  }
+  function markBoldText(text, ranges) {
+    let result = "";
+    let start = 0;
+    for (const range2 of ranges) {
+      if (range2.end <= range2.start) continue;
+      result += text.slice(start, range2.start) + "<b>" + text.slice(range2.start, range2.end) + "</b>";
+      start = range2.end;
+    }
+    return result + text.slice(start);
+  }
+  function readBoldText(text) {
+    const parts = [];
+    let start = 0;
+    let bold = false;
+    let valid = true;
+    for (const match of text.matchAll(BOLD_TAG)) {
+      if (match.index > start) parts.push({ text: text.slice(start, match.index), bold });
+      const opening = match[0] === "<b>";
+      if (opening === bold) valid = false;
+      bold = opening;
+      start = match.index + match[0].length;
+    }
+    if (start < text.length) parts.push({ text: text.slice(start), bold });
+    if (valid && !bold) return parts;
+    return [{ text: text.replace(BOLD_TAG, ""), bold: false }];
+  }
+
   // lib/placeholders.js
   function mathToken(index) {
     return `\u27E6MATH_${String(index).padStart(3, "0")}\u27E7`;
@@ -6174,7 +6270,7 @@ var PdfMathReaderPlugin = (() => {
       if (typeof library.getDocument !== "function") {
         throw new Error("PDF.js did not expose getDocument");
       }
-      library.GlobalWorkerOptions.workerSrc = `${ASSET_BASE}/pdf.worker.min.mjs`;
+      library.GlobalWorkerOptions.workerSrc = `${ASSET_BASE}/pdf.worker.min.mjs?v=2`;
       return library;
     })().catch((error2) => {
       libraryPromise = void 0;
@@ -6418,6 +6514,12 @@ var PdfMathReaderPlugin = (() => {
     if (isCjk(left.slice(-1)) || isCjk(right[0])) return left + right;
     return `${left} ${right}`;
   }
+  function isWrappedSectionHeading(line, first, last2 = first) {
+    const indent = line.x - first.x;
+    const leading = line.baseline - last2.baseline;
+    const height = first.height;
+    return new RegExp("^\\d+(?:\\.\\d+)*\\.?\\s+\\p{Lu}", "u").test(first.text) && !/[.!?:;]$/.test(last2.text) && !/^\d+(?:\.\d+)*\.?\s/.test(line.text) && line.fontName === first.fontName && Math.abs(line.height - height) <= height * 0.1 && indent >= height * 0.8 && indent <= height * 4 && line.x < first.x + first.width && (last2 === first || Math.abs(line.x - last2.x) <= height * 0.5) && leading >= height * 0.75 && leading <= height * 1.6;
+  }
   function normalizeLineText(text) {
     return text.replace(/\u00ad/g, "").replace(/[ \t\u00a0]+/g, " ").replace(/\s+([,.;:!?%)\]])/g, "$1").replace(/([(\[])\s+/g, "$1").trim();
   }
@@ -6450,7 +6552,8 @@ var PdfMathReaderPlugin = (() => {
         height: fontHeight,
         top: baseline - fontHeight * 0.82,
         bottom: baseline + fontHeight * 0.18,
-        fontName: typeof item.fontName === "string" ? item.fontName : ""
+        fontName: typeof item.fontName === "string" ? item.fontName : "",
+        bold: fontIsBold(textContent.styles?.[item.fontName])
       });
     }
     return atoms;
@@ -6538,6 +6641,11 @@ var PdfMathReaderPlugin = (() => {
         line.text += atom.text;
         line.translateText += atom.text;
       }
+      const start = line.translateText.length - atom.text.length;
+      const previousRange = line.boldRanges.at(-1);
+      if (previousRange !== void 0) previousRange.end = Math.min(previousRange.end, start);
+      if (atom.bold === true) line.boldRanges.push({ start, end: line.translateText.length });
+      if (atom.bold !== void 0) line.fontChars += atom.text.replace(/\s/g, "").length;
       line.endX = atom.endX;
       line.right = Math.max(line.right, atom.endX);
       line.height = Math.max(line.height, atom.height);
@@ -6553,11 +6661,14 @@ var PdfMathReaderPlugin = (() => {
         lines.push({
           text,
           translateText,
+          boldRanges: normalizeBoldRanges(current.translateText, translateText, current.boldRanges),
+          fontChars: current.fontChars,
           placeholders: current.placeholders,
           x: current.x,
           top: current.top,
           width: Math.max(1, current.right - current.x),
           height: Math.max(1, current.height),
+          fontName: current.fontName,
           baseline: current.baseline,
           order: current.order
         });
@@ -6586,6 +6697,8 @@ var PdfMathReaderPlugin = (() => {
         current = {
           text: "",
           translateText: "",
+          boldRanges: [],
+          fontChars: 0,
           placeholders: [],
           x: atom.x,
           endX: atom.endX,
@@ -6593,6 +6706,7 @@ var PdfMathReaderPlugin = (() => {
           baseline: atom.y,
           top: atom.top,
           height: fontHeight,
+          fontName: atom.fontName,
           count: 0,
           pendingSpace: false,
           mathRun: null,
@@ -6634,12 +6748,23 @@ var PdfMathReaderPlugin = (() => {
       const shortPrevious = previous.right < pageWidth * 0.88 && line.x <= previous.x + height * 0.75 && gap > Math.max(1, gapThreshold * 0.55);
       const heading = line.height > previous.height * 1.24 && line.height > 9;
       const sentenceContinuation = !verticalReset && !columnJumpRight && !columnJumpLeft && !heading && gap <= Math.max(gapThreshold * 1.35, height * 1.5) && !/[.!?。！？:：;；)\]"”’]$/.test(previous.text.trim()) && /^[a-zà-ÿ0-9(（\[]/.test(line.text);
-      const newParagraph = !sentenceContinuation && (gap > gapThreshold || verticalReset || columnJumpRight || columnJumpLeft || indented || shortPrevious || heading);
+      const firstLine = previous.lines[0];
+      const lastLine = previous.lines[previous.lines.length - 1];
+      const wrappedHeading = isWrappedSectionHeading(line, firstLine, lastLine);
+      const afterWrappedHeading = previous.lines.length > 1 && isWrappedSectionHeading(previous.lines[1], firstLine);
+      const breakByLayout = gap > gapThreshold || verticalReset || columnJumpRight || columnJumpLeft || indented || shortPrevious || heading;
+      const newParagraph = !wrappedHeading && (afterWrappedHeading || !sentenceContinuation && breakByLayout);
       if (newParagraph) {
         paragraphs.push(createParagraph(line));
       } else {
         previous.text = joinLines(previous.text, line.text);
         previous.translateText = joinLines(previous.translateText, line.translateText);
+        const offset = previous.translateText.length - line.translateText.length;
+        const lastRange = previous.boldRanges.at(-1);
+        if (lastRange !== void 0) lastRange.end = Math.min(lastRange.end, offset);
+        for (const { start, end } of line.boldRanges) {
+          previous.boldRanges.push({ start: start + offset, end: end + offset });
+        }
         previous.placeholders.push(...line.placeholders);
         previous.lines.push(line);
         previous.bottom = Math.max(previous.bottom, line.top + line.height);
@@ -6655,7 +6780,21 @@ var PdfMathReaderPlugin = (() => {
       paragraph.bbox = unionBox(
         paragraph.lines.map((line) => [line.x, line.top, line.x + line.width, line.top + line.height])
       );
-      paragraph.translateText = normalizeLineText(paragraph.translateText);
+      const plainTranslation = normalizeLineText(paragraph.translateText);
+      const boldRanges = normalizeBoldRanges(
+        paragraph.translateText,
+        plainTranslation,
+        paragraph.boldRanges
+      );
+      const fontChars = paragraph.lines.reduce((count, line) => count + line.fontChars, 0);
+      const boldChars = boldRanges.reduce(
+        (count, { start, end }) => count + plainTranslation.slice(start, end).replace(/\s/g, "").length,
+        0
+      );
+      if (fontChars > 0) paragraph.boldRatio = Math.min(1, boldChars / fontChars);
+      paragraph.translateText = plainTranslation;
+      if (boldRanges.length > 0) paragraph.emphasizedText = markBoldText(plainTranslation, boldRanges);
+      delete paragraph.boldRanges;
       paragraph.text = normalizeLineText(paragraph.text);
       paragraph.lines.forEach((line, lineIndex) => {
         line.id = `p${index}-l${lineIndex}`;
@@ -6692,6 +6831,7 @@ var PdfMathReaderPlugin = (() => {
         pageIndex,
         bbox: equation.bbox,
         imageBbox: equation.imageBbox,
+        manualBbox: equation.manualBbox,
         equationNumber: equation.equationNumber,
         sourceItemIds: equation.sourceItemIds,
         latex: null,
@@ -6804,6 +6944,7 @@ var PdfMathReaderPlugin = (() => {
     return {
       text: line.text,
       translateText: line.translateText,
+      boldRanges: line.boldRanges.map((range2) => ({ ...range2 })),
       placeholders: [...line.placeholders],
       x: line.x,
       top: line.top,
@@ -7048,7 +7189,6 @@ var PdfMathReaderPlugin = (() => {
   }
   function looksLikeSectionHeading(text) {
     const value = normalize(text);
-    if (/^\d+(?:\.\d+)*[\s.)、]+\S/.test(value)) return true;
     return SECTION_NAMES.test(value.replace(/^\d+(?:\.\d+)*[\s.)、]+/, "").replace(/[.:：]$/, ""));
   }
   function isHeadingParagraph(paragraph, bodySize) {
@@ -7056,11 +7196,12 @@ var PdfMathReaderPlugin = (() => {
     if (text === "" || text.length > 150) return false;
     if ((paragraph.lines?.length ?? 1) > 3) return false;
     if (headingLabel(text) !== null || keywordLabel(text) !== null) return true;
-    if (/^\d+(?:\.\d+)*[\s.)、]+\S/.test(text)) return true;
-    if (SECTION_NAMES.test(text.replace(/^\d+(?:\.\d+)*[\s.)、]+/, "").replace(/[.:：]$/, ""))) {
-      return true;
-    }
-    return paragraph.height >= bodySize * 1.16 && /^[\p{Lu}\u4e00-\u9fff]/u.test(text);
+    if (looksLikeSectionHeading(text)) return true;
+    if (/[.!?。！？;；]$/.test(text)) return false;
+    if (!/^(?:\d+(?:\.\d+)*[.)、]?\s+)?[\p{Lu}\p{Script=Han}]/u.test(text)) return false;
+    if (paragraph.boldRatio !== void 0 && paragraph.boldRatio >= 0.8) return true;
+    if (paragraph.boldRatio !== void 0 && paragraph.height < bodySize * 1.24) return false;
+    return /^\d+(?:\.\d+)*[.)、]?\s/.test(text) || paragraph.height >= bodySize * (paragraph.boldRatio === void 0 ? 1.16 : 1.24);
   }
   function looksLikeAffiliation(text) {
     return ORG.test(text);
@@ -7446,8 +7587,7 @@ var PdfMathReaderPlugin = (() => {
     if (keywordLabel(paragraph.text) !== null) return true;
     if (isFootnote(paragraph)) return true;
     if (paragraph.height < bodySize * 0.86) return true;
-    if (looksLikeSectionHeading(paragraph.text)) return true;
-    return isHeadingParagraph(paragraph, bodySize) && paragraph.height >= bodySize * 1.06;
+    return isHeadingParagraph(paragraph, bodySize);
   }
   function findAbstractBody(paragraphs, abstract, bodySize) {
     const body = [];
@@ -7675,7 +7815,7 @@ var PdfMathReaderPlugin = (() => {
           units.push({
             id: block.translationId,
             text: paragraph.text,
-            translateText: paragraph.translateText || paragraph.text,
+            translateText: paragraph.emphasizedText ?? (paragraph.translateText || paragraph.text),
             placeholders: paragraph.placeholders ?? [],
             block,
             kind: "paragraph"
@@ -24380,6 +24520,8 @@ var PdfMathReaderPlugin = (() => {
     "equation.selectHint": "\u5728\u9875\u9762\u4E0A\u62D6\u62FD\u6846\u9009\u5B8C\u6574\u516C\u5F0F\u533A\u57DF\uFF1BEsc \u53D6\u6D88\u3002",
     "equation.added": "\u5DF2\u6807\u8BB0\u4E3A\u516C\u5F0F",
     "equation.removed": "\u5DF2\u53D6\u6D88\u516C\u5F0F\u6807\u8BB0",
+    "equation.adjust": "\u8C03\u6574\u516C\u5F0F\u8303\u56F4",
+    "equation.saved": "\u5DF2\u66F4\u65B0\u516C\u5F0F\u8303\u56F4",
     "equation.reset": "\u5DF2\u6062\u590D\u81EA\u52A8\u8BC6\u522B",
     "equation.restore": "\u6062\u590D\u81EA\u52A8\u8BC6\u522B",
     "equation.emptyRegion": "\u6846\u9009\u533A\u57DF\u6CA1\u6709\u53EF\u8BC6\u522B\u7684\u6587\u672C\uFF0C\u8BF7\u91CD\u65B0\u6846\u9009\u3002",
@@ -24410,7 +24552,7 @@ var PdfMathReaderPlugin = (() => {
     "figure.selected": "\u5DF2\u6DFB\u52A0\u56FE\u8868\u533A\u57DF",
     "figure.tooSmall": "\u6846\u9009\u533A\u57DF\u592A\u5C0F\uFF0C\u8BF7\u62D6\u62FD\u51FA\u5B8C\u6574\u56FE\u8868\u3002",
     "figure.adjust": "\u8C03\u6574\u8303\u56F4",
-    "figure.adjustHint": "\u62D6\u52A8\u8FB9\u6846\u8C03\u6574\u8303\u56F4\uFF0C\u9760\u8FD1\u6587\u5B57\u8FB9\u7F18\u4F1A\u81EA\u52A8\u5438\u9644\uFF1BEnter \u4FDD\u5B58\uFF0CEsc \u53D6\u6D88\u3002",
+    "region.adjustHint": "\u62D6\u52A8\u8FB9\u6846\u8C03\u6574\u8303\u56F4\u3002Enter \u4FDD\u5B58\uFF0CEsc \u53D6\u6D88\u3002",
     "figure.save": "\u4FDD\u5B58\u8303\u56F4",
     "figure.cancel": "\u53D6\u6D88",
     "figure.saved": "\u5DF2\u66F4\u65B0\u56FE\u8868\u8303\u56F4",
@@ -24664,6 +24806,8 @@ var PdfMathReaderPlugin = (() => {
     "equation.selectHint": "Drag a box around the complete equation; press Esc to cancel.",
     "equation.added": "Marked as an equation",
     "equation.removed": "Equation mark removed",
+    "equation.adjust": "Adjust equation bounds",
+    "equation.saved": "Equation bounds updated",
     "equation.reset": "Automatic detection restored",
     "equation.restore": "Restore auto-detection",
     "equation.emptyRegion": "No text was found inside the selected box. Try again.",
@@ -24694,7 +24838,7 @@ var PdfMathReaderPlugin = (() => {
     "figure.selected": "Figure region added",
     "figure.tooSmall": "The selected box is too small. Drag around the whole figure.",
     "figure.adjust": "Adjust bounds",
-    "figure.adjustHint": "Drag an edge to adjust the crop; edges snap to text lines. Enter saves, Esc cancels.",
+    "region.adjustHint": "Drag an edge to adjust the crop. Enter saves, Esc cancels.",
     "figure.save": "Save bounds",
     "figure.cancel": "Cancel",
     "figure.saved": "Figure bounds updated",
@@ -26505,6 +26649,9 @@ var PdfMathReaderPlugin = (() => {
     if (box[2] - box[0] < 1 || box[3] - box[1] < 1) return null;
     return box;
   }
+  function sameBox(left, right) {
+    return right !== void 0 && left.every((value, index) => value === right[index]);
+  }
   function loadEquationOverrides() {
     try {
       const raw = window.localStorage?.getItem(EQUATIONS_KEY);
@@ -26518,7 +26665,16 @@ var PdfMathReaderPlugin = (() => {
         for (const [pageIndex, entry] of Object.entries(pages)) {
           const index = Number(pageIndex);
           if (!Number.isInteger(index) || index < 0) continue;
-          const added = Array.isArray(entry?.added) ? entry.added.map((item) => normalizeBox(item?.bbox)).filter((box) => box !== null).map((box) => ({ bbox: box })).slice(0, 200) : [];
+          const added = Array.isArray(entry?.added) ? entry.added.map((item) => {
+            const bbox = normalizeBox(item?.bbox);
+            if (bbox === null) return null;
+            const replaces = normalizeBox(item?.replaces);
+            return {
+              bbox,
+              ...item.exact === true ? { exact: true } : {},
+              ...replaces === null ? {} : { replaces }
+            };
+          }).filter((item) => item !== null).slice(0, 200) : [];
           const removed = Array.isArray(entry?.removed) ? entry.removed.map(normalizeBox).filter((box) => box !== null).slice(0, 200) : [];
           const figures = Array.isArray(entry?.figures) ? entry.figures.map(normalizeBox).filter((box) => box !== null).slice(0, 200) : [];
           const manualFigures = Array.isArray(entry?.manualFigures) ? entry.manualFigures.map((item) => {
@@ -27095,6 +27251,11 @@ var PdfMathReaderPlugin = (() => {
       }
     );
   }
+  function renderBoldParts(parts) {
+    return parts.map(
+      (part, index) => part.bold ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("strong", { children: part.text }, index) : part.text
+    );
+  }
   function TranslationBlock({ tt, translation, status, error: error2, onRetry, className }) {
     if (error2) {
       return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "pmr-seg-err", children: [
@@ -27113,7 +27274,9 @@ var PdfMathReaderPlugin = (() => {
         )
       ] });
     }
-    if (translation?.text) return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className, children: translation.text });
+    if (translation?.text) {
+      return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className, children: translation.parts === void 0 ? translation.text : renderBoldParts(translation.parts) });
+    }
     if (status === "loading") {
       return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
         /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-seg-skeleton" }),
@@ -27475,7 +27638,12 @@ var PdfMathReaderPlugin = (() => {
         copyText: copyValue,
         copyLabel: mode !== "source" && translation?.text ? tt("action.copyTranslation") : tt("action.copySource"),
         children: [
-          mode !== "translation" && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-seg-src", children: paragraph.text }),
+          mode !== "translation" && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-seg-src", children: paragraph.emphasizedText === void 0 ? paragraph.text : renderBoldParts(
+            readBoldText(paragraph.emphasizedText).map((part) => ({
+              ...part,
+              text: restorePlaceholders(part.text, paragraph.placeholders)
+            }))
+          ) }),
           mode !== "source" && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
             TranslationBlock,
             {
@@ -27526,18 +27694,6 @@ var PdfMathReaderPlugin = (() => {
   }
   function clampNumber(value, min, max) {
     return Math.min(max, Math.max(min, value));
-  }
-  function nearestSnap(value, targets, threshold) {
-    let best = value;
-    let bestDistance = threshold;
-    for (const target of targets) {
-      const distance = Math.abs(target - value);
-      if (distance < bestDistance) {
-        best = target;
-        bestDistance = distance;
-      }
-    }
-    return best;
   }
   function useElementSize(ref) {
     const [size, setSize] = (0, import_react2.useState)({ width: 0, height: 0 });
@@ -27920,7 +28076,7 @@ var PdfMathReaderPlugin = (() => {
       }
     );
   }
-  var FIGURE_HANDLES = [
+  var REGION_HANDLES = [
     ["nw", 0, 0],
     ["n", 50, 0],
     ["ne", 100, 0],
@@ -27930,20 +28086,21 @@ var PdfMathReaderPlugin = (() => {
     ["s", 50, 100],
     ["se", 100, 100]
   ];
-  function figureCursor(handle) {
+  function regionCursor(handle) {
     if (handle === "n" || handle === "s") return "ns-resize";
     if (handle === "e" || handle === "w") return "ew-resize";
     if (handle === "nw" || handle === "se") return "nwse-resize";
     return "nesw-resize";
   }
-  function FigureBoundsEditor({
+  function RegionBoundsEditor({
     tt,
     box,
     scale: scale2,
     pageWidth,
     pageHeight,
-    targets,
+    kind,
     viewerRef,
+    autoScroll,
     onSave,
     onCancel
   }) {
@@ -27953,85 +28110,61 @@ var PdfMathReaderPlugin = (() => {
     (0, import_react2.useEffect)(() => {
       setDraft(box);
     }, [box]);
-    const normalize3 = (0, import_react2.useCallback)(
-      (value) => {
-        let [x0, y0, x1, y1] = value;
-        x0 = clampNumber(x0, 0, pageWidth);
-        y0 = clampNumber(y0, 0, pageHeight);
-        x1 = clampNumber(x1, 0, pageWidth);
-        y1 = clampNumber(y1, 0, pageHeight);
-        if (x1 - x0 < 8) x1 = Math.min(pageWidth, x0 + 8);
-        if (y1 - y0 < 8) y1 = Math.min(pageHeight, y0 + 8);
-        return [x0, y0, x1, y1];
-      },
-      [pageHeight, pageWidth]
-    );
     (0, import_react2.useEffect)(() => {
       const onKeyDown = (event) => {
-        if (event.key === "Escape") {
-          event.preventDefault();
-          event.stopPropagation();
-          onCancel();
-        }
+        const cancel = event.key === "Escape";
+        const save = event.key === "Enter" && !event.target?.closest?.(".pmr-fig-editor-actions button") && !isEditableTarget(event.target);
+        if (!save && !cancel) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (cancel) onCancel();
+        else onSave(draft);
       };
       window.addEventListener("keydown", onKeyDown, true);
       return () => window.removeEventListener("keydown", onKeyDown, true);
-    }, [onCancel]);
+    }, [draft, onCancel, onSave]);
     const startDrag = (handle) => (event) => {
-      if (event.button !== 0) return;
+      if (event.button !== 0 || dragRef.current !== null) return;
       event.preventDefault();
       event.stopPropagation();
       dragRef.current = {
         handle,
+        pointerId: event.pointerId,
         startX: event.clientX,
         startY: event.clientY,
-        box: [...draft]
+        scrollLeft: viewerRef.current?.scrollLeft ?? 0,
+        scrollTop: viewerRef.current?.scrollTop ?? 0,
+        box: draft
       };
-      const move = (moveEvent) => {
-        const drag = dragRef.current;
-        if (drag === null) return;
-        const dx = (moveEvent.clientX - drag.startX) / scaleValue;
-        const dy = (moveEvent.clientY - drag.startY) / scaleValue;
-        let [x0, y0, x1, y1] = drag.box;
-        if (handle === "move") {
-          x0 += dx;
-          x1 += dx;
-          y0 += dy;
-          y1 += dy;
-        } else {
-          if (handle.includes("w")) x0 += dx;
-          if (handle.includes("e")) x1 += dx;
-          if (handle.includes("n")) y0 += dy;
-          if (handle.includes("s")) y1 += dy;
-        }
-        const threshold = 6 / scaleValue;
-        if (handle !== "move") {
-          if (handle.includes("w")) x0 = nearestSnap(x0, targets.xs, threshold);
-          if (handle.includes("e")) x1 = nearestSnap(x1, targets.xs, threshold);
-          if (handle.includes("n")) y0 = nearestSnap(y0, targets.ys, threshold);
-          if (handle.includes("s")) y1 = nearestSnap(y1, targets.ys, threshold);
-        }
-        const next = normalize3([Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1)]);
-        setDraft(next);
-        const viewer = viewerRef.current;
-        if (viewer !== null) {
-          const rect = viewer.getBoundingClientRect();
-          const margin = 38;
-          if (moveEvent.clientY < rect.top + margin) viewer.scrollTop -= 14;
-          else if (moveEvent.clientY > rect.bottom - margin) viewer.scrollTop += 14;
-          if (moveEvent.clientX < rect.left + margin) viewer.scrollLeft -= 14;
-          else if (moveEvent.clientX > rect.right - margin) viewer.scrollLeft += 14;
-        }
-      };
-      const end = () => {
-        dragRef.current = null;
-        window.removeEventListener("pointermove", move);
-        window.removeEventListener("pointerup", end);
-        window.removeEventListener("pointercancel", end);
-      };
-      window.addEventListener("pointermove", move);
-      window.addEventListener("pointerup", end);
-      window.addEventListener("pointercancel", end);
+      event.currentTarget.setPointerCapture(event.pointerId);
+    };
+    const moveDrag = (event) => {
+      const drag = dragRef.current;
+      if (drag === null || drag.pointerId !== event.pointerId) return;
+      const viewer = viewerRef.current;
+      if (viewer !== null) {
+        autoScroll(event.clientX, event.clientY);
+      }
+      const dx = (event.clientX - drag.startX + (viewer?.scrollLeft ?? 0) - drag.scrollLeft) / scaleValue;
+      const dy = (event.clientY - drag.startY + (viewer?.scrollTop ?? 0) - drag.scrollTop) / scaleValue;
+      let [x0, y0, x1, y1] = drag.box;
+      const { handle } = drag;
+      if (handle === "move") {
+        const moveX = clampNumber(dx, -x0, pageWidth - x1);
+        const moveY = clampNumber(dy, -y0, pageHeight - y1);
+        setDraft([x0 + moveX, y0 + moveY, x1 + moveX, y1 + moveY]);
+        return;
+      }
+      const minWidth = Math.min(x1 - x0, kind === "equation" ? 6 : 8);
+      const minHeight = Math.min(y1 - y0, kind === "equation" ? 4 : 8);
+      if (handle.includes("w")) x0 = clampNumber(x0 + dx, 0, x1 - minWidth);
+      if (handle.includes("e")) x1 = clampNumber(x1 + dx, x0 + minWidth, pageWidth);
+      if (handle.includes("n")) y0 = clampNumber(y0 + dy, 0, y1 - minHeight);
+      if (handle.includes("s")) y1 = clampNumber(y1 + dy, y0 + minHeight, pageHeight);
+      setDraft([x0, y0, x1, y1]);
+    };
+    const endDrag = (event) => {
+      if (dragRef.current?.pointerId === event.pointerId) dragRef.current = null;
     };
     return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "pmr-fig-editor", children: [
       /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
@@ -28045,11 +28178,13 @@ var PdfMathReaderPlugin = (() => {
             height: (draft[3] - draft[1]) * scaleValue
           },
           onPointerDown: startDrag("move"),
-          children: FIGURE_HANDLES.map(([name, left, top]) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+          onPointerMove: moveDrag,
+          onLostPointerCapture: endDrag,
+          children: REGION_HANDLES.map(([name, left, top]) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
             "div",
             {
               className: "pmr-fig-editor-handle",
-              style: { left: `${left}%`, top: `${top}%`, cursor: figureCursor(name) },
+              style: { left: `${left}%`, top: `${top}%`, cursor: regionCursor(name) },
               onPointerDown: startDrag(name)
             },
             name
@@ -28057,13 +28192,13 @@ var PdfMathReaderPlugin = (() => {
         }
       ),
       /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "pmr-fig-editor-actions", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-fig-editor-hint", children: tt("figure.adjustHint") }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-fig-editor-hint", children: tt("region.adjustHint") }),
         /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
           "button",
           {
             type: "button",
             className: "pmr-btn pmr-btn-primary",
-            onClick: () => onSave(normalize3(draft)),
+            onClick: () => onSave(draft),
             children: tt("figure.save")
           }
         ),
@@ -28083,6 +28218,7 @@ var PdfMathReaderPlugin = (() => {
     active,
     onLocate,
     onRemove,
+    onAdjust,
     onCopy,
     onNotify,
     saveOrdinal = 0
@@ -28147,6 +28283,16 @@ $$`),
                   title: tt("equation.locate"),
                   "aria-label": tt("equation.locate"),
                   children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(Icon, { name: "search", size: 12 })
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                "button",
+                {
+                  type: "button",
+                  onClick: () => onAdjust(equation),
+                  title: tt("equation.adjust"),
+                  "aria-label": tt("equation.adjust"),
+                  children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(Icon, { name: "crop", size: 12 })
                 }
               ),
               /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
@@ -28542,7 +28688,7 @@ $$`),
     const [equationRect, setEquationRect] = (0, import_react2.useState)(null);
     const [figureSelectMode, setFigureSelectMode] = (0, import_react2.useState)(false);
     const [figureRect, setFigureRect] = (0, import_react2.useState)(null);
-    const [figureEdit, setFigureEdit] = (0, import_react2.useState)(null);
+    const [regionEdit, setRegionEdit] = (0, import_react2.useState)(null);
     const [translationErrors, setTranslationErrors] = (0, import_react2.useState)({});
     const [searchQuery, setSearchQuery] = (0, import_react2.useState)("");
     const [searchState, setSearchState] = (0, import_react2.useState)(EMPTY_SEARCH);
@@ -28646,22 +28792,10 @@ $$`),
       Math.round(viewerWidth),
       renderNonce
     ].join(":");
-    const snapTargets = (0, import_react2.useMemo)(() => {
-      const xs = /* @__PURE__ */ new Set();
-      const ys = /* @__PURE__ */ new Set();
-      for (const atom of pageModel?.atoms ?? []) {
-        if (!Number.isFinite(atom.x) || !Number.isFinite(atom.y)) continue;
-        xs.add(atom.x);
-        xs.add(atom.endX);
-        ys.add(atom.top);
-        ys.add(atom.bottom);
-      }
-      return { xs: [...xs], ys: [...ys] };
-    }, [pageModel]);
     (0, import_react2.useEffect)(() => {
       setFigureSelectMode(false);
       setFigureRect(null);
-      setFigureEdit(null);
+      setRegionEdit(null);
     }, [docFingerprint, pageIndex]);
     (0, import_react2.useEffect)(() => {
       if (!figureSelectMode) return void 0;
@@ -29440,7 +29574,7 @@ $$`),
       if (doc === null) return void 0;
       const onKeyDown = (event) => {
         if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
-        if (figureEdit !== null || figureSelectMode) return;
+        if (regionEdit !== null || figureSelectMode) return;
         if (isEditableTarget(event.target)) return;
         const key = event.key.toLowerCase();
         if (event.key === "Escape") {
@@ -29484,7 +29618,7 @@ $$`),
       };
       window.addEventListener("keydown", onKeyDown);
       return () => window.removeEventListener("keydown", onKeyDown);
-    }, [clearTextSelection, doc, figureEdit, figureSelectMode, goToPage, pageIndex]);
+    }, [clearTextSelection, doc, regionEdit, figureSelectMode, goToPage, pageIndex]);
     (0, import_react2.useEffect)(() => {
       if (doc === null) return void 0;
       const onKeyDown = (event) => {
@@ -29685,7 +29819,7 @@ $$`),
             return {
               ...previous,
               added: previous.added.filter(
-                (entry) => overlapRatio(entry.bbox, equation.bbox) <= 0.3
+                (entry) => !sameBox(entry.bbox, equation.manualBbox)
               )
             };
           }
@@ -29736,27 +29870,49 @@ $$`),
       },
       [commitPageOverrides, figures, notify, tt]
     );
-    const beginFigureEdit = (0, import_react2.useCallback)(
-      (figure) => {
-        setFigureEdit({ figure, box: [...figure.bbox] });
+    const beginRegionEdit = (0, import_react2.useCallback)(
+      (block) => {
+        setRegionEdit({ block, box: [...block.bbox] });
         setFigureSelectMode(false);
         setFigureRect(null);
         setEquationSelectMode(false);
         setEquationRect(null);
-        setActiveEquation(figure.id);
+        equationDragRef.current = null;
+        figureDragRef.current = null;
+        setActiveEquation(block.id);
         setActiveParagraph(null);
         clearTextSelection();
-        scrollToEquation(figure);
-        notify(tt("figure.adjustHint"));
+        scrollToEquation(block);
       },
-      [clearTextSelection, notify, scrollToEquation, tt]
+      [clearTextSelection, scrollToEquation]
     );
-    const saveFigureEdit = (0, import_react2.useCallback)(
+    const saveRegionEdit = (0, import_react2.useCallback)(
       (box) => {
-        const editing = figureEdit;
-        if (editing === null) return;
+        if (regionEdit === null) return;
+        const block = regionEdit.block;
+        const isEquation = block.type === "equation";
+        if (isEquation && !pageModel?.atoms.some((atom) => atomInCrop(atom, box))) {
+          notify(tt("equation.emptyRegion"), "error");
+          return;
+        }
         commitPageOverrides((previous) => {
-          const figure = editing.figure;
+          if (isEquation) {
+            const added = [...previous.added];
+            const index2 = added.findIndex((entry) => sameBox(entry.bbox, block.manualBbox));
+            if (index2 >= 0) {
+              const entry = added[index2];
+              added[index2] = {
+                ...entry,
+                bbox: box,
+                exact: true,
+                replaces: entry.replaces ?? block.bbox
+              };
+            } else {
+              added.push({ bbox: box, exact: true, replaces: block.bbox });
+            }
+            return { ...previous, added };
+          }
+          const figure = block;
           const manualFigures = [...previous.manualFigures];
           const index = manualFigures.findIndex(
             (entry) => figure.manualId ? entry.id === figure.manualId : figure.detectionSource === "manual" && overlapRatio(entry.bbox, figure.bbox) > 0.5
@@ -29772,10 +29928,10 @@ $$`),
           }
           return { ...previous, manualFigures };
         });
-        setFigureEdit(null);
-        notify(tt("figure.saved"));
+        setRegionEdit(null);
+        notify(tt(isEquation ? "equation.saved" : "figure.saved"));
       },
-      [commitPageOverrides, figureEdit, notify, tt]
+      [commitPageOverrides, notify, pageModel, regionEdit, tt]
     );
     const restoreFigure = (0, import_react2.useCallback)(
       (figure) => {
@@ -29809,7 +29965,7 @@ $$`),
       setEquationSelectMode(true);
       setFigureSelectMode(false);
       setFigureRect(null);
-      setFigureEdit(null);
+      setRegionEdit(null);
       setActiveEquation(null);
       setActiveParagraph(null);
       clearTextSelection();
@@ -29826,7 +29982,7 @@ $$`),
       setFigureRect(null);
       setEquationSelectMode(false);
       setEquationRect(null);
-      setFigureEdit(null);
+      setRegionEdit(null);
       setActiveEquation(null);
       setActiveParagraph(null);
       clearTextSelection();
@@ -29926,16 +30082,11 @@ $$`),
         if (drag === null || pageModel === null) return;
         figureDragRef.current = null;
         const point = pagePointFromEvent(event);
-        const threshold = 6 / (currentScale > 0 ? currentScale : 1);
-        const x0 = nearestSnap(Math.min(drag.x0, point.x), snapTargets.xs, threshold);
-        const x1 = nearestSnap(Math.max(drag.x0, point.x), snapTargets.xs, threshold);
-        const y0 = nearestSnap(Math.min(drag.y0, point.y), snapTargets.ys, threshold);
-        const y1 = nearestSnap(Math.max(drag.y0, point.y), snapTargets.ys, threshold);
         const box = [
-          Math.min(x0, x1),
-          Math.min(y0, y1),
-          Math.max(x0, x1),
-          Math.max(y0, y1)
+          Math.min(drag.x0, point.x),
+          Math.min(drag.y0, point.y),
+          Math.max(drag.x0, point.x),
+          Math.max(drag.y0, point.y)
         ];
         setFigureRect(null);
         if (box[2] - box[0] < 8 || box[3] - box[1] < 8) {
@@ -29945,15 +30096,7 @@ $$`),
         setFigureSelectMode(false);
         addManualFigure(box);
       },
-      [
-        addManualFigure,
-        currentScale,
-        notify,
-        pageModel,
-        pagePointFromEvent,
-        snapTargets,
-        tt
-      ]
+      [addManualFigure, notify, pageModel, pagePointFromEvent, tt]
     );
     const handleTextMouseUp = (0, import_react2.useCallback)(
       (event) => {
@@ -30239,12 +30382,18 @@ $$`),
     (0, import_react2.useEffect)(() => {
       setReturnTarget(null);
     }, [docFingerprint]);
-    const setTranslationFor = (0, import_react2.useCallback)((targetPage, id, text) => {
+    const setTranslationFor = (0, import_react2.useCallback)((targetPage, entry, value) => {
+      const { id, paragraph } = entry;
+      const parts = paragraph.block?.paragraph?.emphasizedText === void 0 ? void 0 : readBoldText(value).map((part) => ({
+        ...part,
+        text: restorePlaceholders(part.text, paragraph.placeholders)
+      }));
+      const text = parts === void 0 ? restorePlaceholders(value, paragraph.placeholders) : parts.map((part) => part.text).join("");
       setTranslations((previous) => ({
         ...previous,
         [targetPage]: {
           ...previous[targetPage] ?? {},
-          [id]: { text }
+          [id]: { text, parts }
         }
       }));
       setTranslationErrors((previous) => {
@@ -30315,11 +30464,7 @@ $$`),
               if (!force) {
                 const cached = translationCacheRef.current.get(key);
                 if (cached !== void 0) {
-                  setTranslationFor(
-                    targetPage,
-                    entry.id,
-                    restorePlaceholders(cached, entry.paragraph.placeholders)
-                  );
+                  setTranslationFor(targetPage, entry, cached);
                   applied += 1;
                   continue;
                 }
@@ -30358,11 +30503,7 @@ $$`),
               }
               const text = typeof item.text === "string" ? item.text : entry.text;
               translationCacheRef.current.set(key, text);
-              setTranslationFor(
-                targetPage,
-                entry.id,
-                restorePlaceholders(text, entry.paragraph.placeholders)
-              );
+              setTranslationFor(targetPage, entry, text);
               applied += 1;
             }
           }
@@ -31407,7 +31548,7 @@ ${body}
                   "button",
                   {
                     type: "button",
-                    className: `pmr-btn pmr-eq-select-btn ${equationSelectMode ? "pmr-btn-primary" : "pmr-btn-ghost"}`,
+                    className: `pmr-btn pmr-eq-select-btn ${equationSelectMode || regionEdit?.block.type === "equation" ? "pmr-btn-primary" : "pmr-btn-ghost"}`,
                     onClick: beginEquationSelection,
                     title: tt("equation.select"),
                     disabled: pageModel === null,
@@ -31421,7 +31562,7 @@ ${body}
                   "button",
                   {
                     type: "button",
-                    className: `pmr-btn pmr-eq-select-btn ${figureSelectMode || figureEdit !== null ? "pmr-btn-primary" : "pmr-btn-ghost"}`,
+                    className: `pmr-btn pmr-eq-select-btn ${figureSelectMode || regionEdit?.block.type === "figure" ? "pmr-btn-primary" : "pmr-btn-ghost"}`,
                     onClick: beginFigureSelection,
                     title: tt("figure.select"),
                     disabled: pageModel === null,
@@ -31686,7 +31827,7 @@ ${body}
                           `search-${hitIndex}-${rectIndex}`
                         ))
                       ),
-                      activeOverlayBlock !== void 0 && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                      activeOverlayBlock !== void 0 && regionEdit === null && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                         "div",
                         {
                           className: "pmr-hl pmr-eq-hl",
@@ -31759,19 +31900,21 @@ ${body}
                         )
                       }
                     ),
-                    figureEdit !== null && pageSize !== null && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-                      FigureBoundsEditor,
+                    regionEdit !== null && pageSize !== null && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                      RegionBoundsEditor,
                       {
                         tt,
-                        box: figureEdit.box,
+                        box: regionEdit.box,
                         scale: currentScale,
                         pageWidth: pageSize.width / currentScale,
                         pageHeight: pageSize.height / currentScale,
-                        targets: snapTargets,
+                        kind: regionEdit.block.type,
                         viewerRef,
-                        onSave: saveFigureEdit,
-                        onCancel: () => setFigureEdit(null)
-                      }
+                        autoScroll: autoScrollViewer,
+                        onSave: saveRegionEdit,
+                        onCancel: () => setRegionEdit(null)
+                      },
+                      regionEdit.block.id
                     ),
                     renderState === "loading" && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-page-loading", children: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { style: { display: "inline-flex", alignItems: "center", gap: 7 }, children: [
                       /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-spinner" }),
@@ -32056,6 +32199,7 @@ ${body}
                                   active: activeEquation === block.id,
                                   onLocate: focusEquation,
                                   onRemove: removeEquation,
+                                  onAdjust: beginRegionEdit,
                                   onCopy: copyText,
                                   onNotify: notify,
                                   saveOrdinal: saveOrdinals.get(block.id) ?? 0
@@ -32078,7 +32222,7 @@ ${body}
                                   active: activeEquation === block.id,
                                   onLocate: focusEquation,
                                   onRemove: removeFigure,
-                                  onAdjust: beginFigureEdit,
+                                  onAdjust: beginRegionEdit,
                                   onRestore: restoreFigure,
                                   onCopy: copyText,
                                   onNotify: notify,

@@ -20,6 +20,7 @@ import {
   collectFigureRegions,
   detectFigureRegions,
 } from './figures.js'
+import { fontIsBold, markBoldText, normalizeBoldRanges } from './emphasis.js'
 import { mathToken } from '../lib/placeholders.js'
 
 const ASSET_BASE = '/pdf-reader/assets'
@@ -49,7 +50,8 @@ export function loadPdfJs() {
     if (typeof library.getDocument !== 'function') {
       throw new Error('PDF.js did not expose getDocument')
     }
-    library.GlobalWorkerOptions.workerSrc = `${ASSET_BASE}/pdf.worker.min.mjs`
+    // The worker includes PDF font names in text styles for emphasis detection.
+    library.GlobalWorkerOptions.workerSrc = `${ASSET_BASE}/pdf.worker.min.mjs?v=2`
     return library
   })().catch((error) => {
     libraryPromise = undefined
@@ -366,6 +368,25 @@ function joinLines(left, right) {
   return `${left} ${right}`
 }
 
+function isWrappedSectionHeading(line, first, last = first) {
+  const indent = line.x - first.x
+  const leading = line.baseline - last.baseline
+  const height = first.height
+  return (
+    /^\d+(?:\.\d+)*\.?\s+\p{Lu}/u.test(first.text) &&
+    !/[.!?:;]$/.test(last.text) &&
+    !/^\d+(?:\.\d+)*\.?\s/.test(line.text) &&
+    line.fontName === first.fontName &&
+    Math.abs(line.height - height) <= height * 0.1 &&
+    indent >= height * 0.8 &&
+    indent <= height * 4 &&
+    line.x < first.x + first.width &&
+    (last === first || Math.abs(line.x - last.x) <= height * 0.5) &&
+    leading >= height * 0.75 &&
+    leading <= height * 1.6
+  )
+}
+
 function normalizeLineText(text) {
   return text
     .replace(/\u00ad/g, '')
@@ -410,6 +431,7 @@ export function buildAtoms(library, textContent, viewport) {
       top: baseline - fontHeight * 0.82,
       bottom: baseline + fontHeight * 0.18,
       fontName: typeof item.fontName === 'string' ? item.fontName : '',
+      bold: fontIsBold(textContent.styles?.[item.fontName]),
     })
   }
   return atoms
@@ -519,6 +541,11 @@ export function buildPageModel(library, textContent, viewport, options = {}) {
       line.text += atom.text
       line.translateText += atom.text
     }
+    const start = line.translateText.length - atom.text.length
+    const previousRange = line.boldRanges.at(-1)
+    if (previousRange !== undefined) previousRange.end = Math.min(previousRange.end, start)
+    if (atom.bold === true) line.boldRanges.push({ start, end: line.translateText.length })
+    if (atom.bold !== undefined) line.fontChars += atom.text.replace(/\s/g, '').length
     line.endX = atom.endX
     line.right = Math.max(line.right, atom.endX)
     line.height = Math.max(line.height, atom.height)
@@ -535,11 +562,14 @@ export function buildPageModel(library, textContent, viewport, options = {}) {
       lines.push({
         text,
         translateText,
+        boldRanges: normalizeBoldRanges(current.translateText, translateText, current.boldRanges),
+        fontChars: current.fontChars,
         placeholders: current.placeholders,
         x: current.x,
         top: current.top,
         width: Math.max(1, current.right - current.x),
         height: Math.max(1, current.height),
+        fontName: current.fontName,
         baseline: current.baseline,
         order: current.order,
       })
@@ -583,6 +613,8 @@ export function buildPageModel(library, textContent, viewport, options = {}) {
       current = {
         text: '',
         translateText: '',
+        boldRanges: [],
+        fontChars: 0,
         placeholders: [],
         x: atom.x,
         endX: atom.endX,
@@ -590,6 +622,7 @@ export function buildPageModel(library, textContent, viewport, options = {}) {
         baseline: atom.y,
         top: atom.top,
         height: fontHeight,
+        fontName: atom.fontName,
         count: 0,
         pendingSpace: false,
         mathRun: null,
@@ -652,20 +685,33 @@ export function buildPageModel(library, textContent, viewport, options = {}) {
       gap <= Math.max(gapThreshold * 1.35, height * 1.5) &&
       !/[.!?。！？:：;；)\]"”’]$/.test(previous.text.trim()) &&
       /^[a-zà-ÿ0-9(（\[]/.test(line.text)
+    const firstLine = previous.lines[0]
+    const lastLine = previous.lines[previous.lines.length - 1]
+    const wrappedHeading = isWrappedSectionHeading(line, firstLine, lastLine)
+    const afterWrappedHeading =
+      previous.lines.length > 1 &&
+      isWrappedSectionHeading(previous.lines[1], firstLine)
+    const breakByLayout =
+      gap > gapThreshold ||
+      verticalReset ||
+      columnJumpRight ||
+      columnJumpLeft ||
+      indented ||
+      shortPrevious ||
+      heading
     const newParagraph =
-      !sentenceContinuation &&
-      (gap > gapThreshold ||
-        verticalReset ||
-        columnJumpRight ||
-        columnJumpLeft ||
-        indented ||
-        shortPrevious ||
-        heading)
+      !wrappedHeading && (afterWrappedHeading || (!sentenceContinuation && breakByLayout))
     if (newParagraph) {
       paragraphs.push(createParagraph(line))
     } else {
       previous.text = joinLines(previous.text, line.text)
       previous.translateText = joinLines(previous.translateText, line.translateText)
+      const offset = previous.translateText.length - line.translateText.length
+      const lastRange = previous.boldRanges.at(-1)
+      if (lastRange !== undefined) lastRange.end = Math.min(lastRange.end, offset)
+      for (const { start, end } of line.boldRanges) {
+        previous.boldRanges.push({ start: start + offset, end: end + offset })
+      }
       previous.placeholders.push(...line.placeholders)
       previous.lines.push(line)
       previous.bottom = Math.max(previous.bottom, line.top + line.height)
@@ -682,7 +728,21 @@ export function buildPageModel(library, textContent, viewport, options = {}) {
     paragraph.bbox = unionBox(
       paragraph.lines.map((line) => [line.x, line.top, line.x + line.width, line.top + line.height]),
     )
-    paragraph.translateText = normalizeLineText(paragraph.translateText)
+    const plainTranslation = normalizeLineText(paragraph.translateText)
+    const boldRanges = normalizeBoldRanges(
+      paragraph.translateText,
+      plainTranslation,
+      paragraph.boldRanges,
+    )
+    const fontChars = paragraph.lines.reduce((count, line) => count + line.fontChars, 0)
+    const boldChars = boldRanges.reduce(
+      (count, { start, end }) => count + plainTranslation.slice(start, end).replace(/\s/g, '').length,
+      0,
+    )
+    if (fontChars > 0) paragraph.boldRatio = Math.min(1, boldChars / fontChars)
+    paragraph.translateText = plainTranslation
+    if (boldRanges.length > 0) paragraph.emphasizedText = markBoldText(plainTranslation, boldRanges)
+    delete paragraph.boldRanges
     paragraph.text = normalizeLineText(paragraph.text)
     paragraph.lines.forEach((line, lineIndex) => {
       line.id = `p${index}-l${lineIndex}`
@@ -721,6 +781,7 @@ export function buildPageModel(library, textContent, viewport, options = {}) {
       pageIndex,
       bbox: equation.bbox,
       imageBbox: equation.imageBbox,
+      manualBbox: equation.manualBbox,
       equationNumber: equation.equationNumber,
       sourceItemIds: equation.sourceItemIds,
       latex: null,
@@ -860,6 +921,7 @@ function createParagraph(line) {
   return {
     text: line.text,
     translateText: line.translateText,
+    boldRanges: line.boldRanges.map((range) => ({ ...range })),
     placeholders: [...line.placeholders],
     x: line.x,
     top: line.top,

@@ -171,6 +171,24 @@ test('attaches labels to a figure but leaves its caption in the text flow', () =
   assert.equal(atomIds.has(4), false, 'caption must stay in the text flow')
 })
 
+test('same-row prose outside the figure stays out of automatic and manual crops', () => {
+  const atoms = [
+    atom(0, 'Prose in the adjacent column', 45, 140, 73),
+    atom(1, 'Input', 123, 140, 40),
+    atom(2, 'Output', 171, 140, 50),
+    atom(3, 'A separate line above the box', 135, 108, 140),
+  ]
+  const bbox = [120, 117, 230, 155]
+  const automatic = assignFigureLabels(atoms, [{ bbox, source: 'vector' }])
+  const manual = assignFigureLabels(atoms, [{ bbox, source: 'manual' }])
+  for (const result of [automatic, manual]) {
+    assert.deepEqual(result.figures[0].bbox, bbox)
+    assert.deepEqual(result.figures[0].imageBbox, bbox)
+    assert.deepEqual([...result.atomIds], [1, 2])
+    assert.match(result.figures[0].labels[0].text, /Input.*Output/)
+  }
+})
+
 test('a nearby table caption does not override a closer figure caption', () => {
   const atoms = [
     atom(0, 'Figure 3: Chart.', 120, 210, 140),

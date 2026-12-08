@@ -116,6 +116,28 @@ test('manual overrides can remove an automatic equation and add a boxed region',
   }
 })
 
+test('an edited equation replaces the automatic crop and keeps exact bounds', () => {
+  const atoms = syntheticEquationAtoms()
+  const options = { pageWidth: 612, pageHeight: 792 }
+  const automatic = analyzeEquations(atoms, options).equations[0]
+  const bbox = [195, 81, 360, 111]
+  const edited = analyzeEquations(atoms, {
+    ...options,
+    overrides: {
+      added: [{ bbox, exact: true, replaces: automatic.bbox }],
+    },
+  })
+  assert.equal(edited.equations.length, 1)
+  const equation = edited.equations[0]
+  assert.equal(equation.detectionSource, 'manual')
+  assert.equal(equation.equationNumber, '(1)')
+  assert.deepEqual(equation.manualBbox, bbox)
+  assert.deepEqual(equation.bbox, bbox)
+  assert.deepEqual(equation.imageBbox, bbox)
+  assert.ok(edited.equationAtomIds.has(1))
+  assert.ok(!edited.equationAtomIds.has(11), 'adjacent prose stays in the text flow')
+})
+
 test('keeps a two-column equation inside its own column', () => {
   const atoms = []
   let index = 0

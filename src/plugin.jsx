@@ -29,8 +29,9 @@ import {
   resolveOutline,
   supportsRasterSnapshot,
 } from './pdf'
-import { overlapRatio } from './equations'
+import { atomInCrop, overlapRatio } from './equations'
 import { composeReading } from './article'
+import { readBoldText } from './emphasis.js'
 import { collectFigureRegions } from './figures'
 import { exportImagePdf, exportOrdinals, saveFileName, saveRenderOptions } from './figure-export'
 import {
@@ -278,6 +279,10 @@ function normalizeBox(value) {
   return box
 }
 
+function sameBox(left, right) {
+  return right !== undefined && left.every((value, index) => value === right[index])
+}
+
 /** Equation and figure corrections persist per document fingerprint and page. */
 function loadEquationOverrides() {
   try {
@@ -294,9 +299,17 @@ function loadEquationOverrides() {
         if (!Number.isInteger(index) || index < 0) continue
         const added = Array.isArray(entry?.added)
           ? entry.added
-              .map((item) => normalizeBox(item?.bbox))
-              .filter((box) => box !== null)
-              .map((box) => ({ bbox: box }))
+              .map((item) => {
+                const bbox = normalizeBox(item?.bbox)
+                if (bbox === null) return null
+                const replaces = normalizeBox(item?.replaces)
+                return {
+                  bbox,
+                  ...(item.exact === true ? { exact: true } : {}),
+                  ...(replaces === null ? {} : { replaces }),
+                }
+              })
+              .filter((item) => item !== null)
               .slice(0, 200)
           : []
         const removed = Array.isArray(entry?.removed)
@@ -939,6 +952,12 @@ function PageThumbnail({ pdf, pageNumber, label, active, width, cacheKey, onClic
   )
 }
 
+function renderBoldParts(parts) {
+  return parts.map((part, index) =>
+    part.bold ? <strong key={index}>{part.text}</strong> : part.text,
+  )
+}
+
 function TranslationBlock({ tt, translation, status, error, onRetry, className }) {
   if (error) {
     return (
@@ -959,7 +978,13 @@ function TranslationBlock({ tt, translation, status, error, onRetry, className }
       </div>
     )
   }
-  if (translation?.text) return <div className={className}>{translation.text}</div>
+  if (translation?.text) {
+    return (
+      <div className={className}>
+        {translation.parts === undefined ? translation.text : renderBoldParts(translation.parts)}
+      </div>
+    )
+  }
   if (status === 'loading') {
     return (
       <>
@@ -1392,7 +1417,18 @@ function SegmentCard({
           : tt('action.copySource')
       }
     >
-      {mode !== 'translation' && <div className="pmr-seg-src">{paragraph.text}</div>}
+      {mode !== 'translation' && (
+        <div className="pmr-seg-src">
+          {paragraph.emphasizedText === undefined
+            ? paragraph.text
+            : renderBoldParts(
+              readBoldText(paragraph.emphasizedText).map((part) => ({
+                ...part,
+                text: restorePlaceholders(part.text, paragraph.placeholders),
+              })),
+            )}
+        </div>
+      )}
       {mode !== 'source' && (
         <TranslationBlock
           tt={tt}
@@ -1452,19 +1488,6 @@ function useCropImage({ pdf, pageIndex, cache, cacheKey, cropBbox, displayWidth,
 
 function clampNumber(value, min, max) {
   return Math.min(max, Math.max(min, value))
-}
-
-function nearestSnap(value, targets, threshold) {
-  let best = value
-  let bestDistance = threshold
-  for (const target of targets) {
-    const distance = Math.abs(target - value)
-    if (distance < bestDistance) {
-      best = target
-      bestDistance = distance
-    }
-  }
-  return best
 }
 
 function useElementSize(ref) {
@@ -1852,7 +1875,7 @@ function RegionViewer({
   )
 }
 
-const FIGURE_HANDLES = [
+const REGION_HANDLES = [
   ['nw', 0, 0],
   ['n', 50, 0],
   ['ne', 100, 0],
@@ -1863,7 +1886,7 @@ const FIGURE_HANDLES = [
   ['se', 100, 100],
 ]
 
-function figureCursor(handle) {
+function regionCursor(handle) {
   if (handle === 'n' || handle === 's') return 'ns-resize'
   if (handle === 'e' || handle === 'w') return 'ew-resize'
   if (handle === 'nw' || handle === 'se') return 'nwse-resize'
@@ -1871,19 +1894,17 @@ function figureCursor(handle) {
 }
 
 /**
- * Drag the eight edges of an existing figure region, with snapping to nearby
- * text-line edges and auto-scrolling while the pointer approaches the viewer
- * edge. The draft stays in canonical page points, so the saved box is
- * independent of the current zoom.
+ * Edit a crop in canonical page points so saving is independent of zoom.
  */
-function FigureBoundsEditor({
+function RegionBoundsEditor({
   tt,
   box,
   scale,
   pageWidth,
   pageHeight,
-  targets,
+  kind,
   viewerRef,
+  autoScroll,
   onSave,
   onCancel,
 }) {
@@ -1895,87 +1916,66 @@ function FigureBoundsEditor({
     setDraft(box)
   }, [box])
 
-  const normalize = useCallback(
-    (value) => {
-      let [x0, y0, x1, y1] = value
-      x0 = clampNumber(x0, 0, pageWidth)
-      y0 = clampNumber(y0, 0, pageHeight)
-      x1 = clampNumber(x1, 0, pageWidth)
-      y1 = clampNumber(y1, 0, pageHeight)
-      if (x1 - x0 < 8) x1 = Math.min(pageWidth, x0 + 8)
-      if (y1 - y0 < 8) y1 = Math.min(pageHeight, y0 + 8)
-      return [x0, y0, x1, y1]
-    },
-    [pageHeight, pageWidth],
-  )
-
   useEffect(() => {
     const onKeyDown = (event) => {
-      if (event.key === 'Escape') {
-        event.preventDefault()
-        event.stopPropagation()
-        onCancel()
-      }
+      const cancel = event.key === 'Escape'
+      const save = event.key === 'Enter' &&
+        !event.target?.closest?.('.pmr-fig-editor-actions button') &&
+        !isEditableTarget(event.target)
+      if (!save && !cancel) return
+      event.preventDefault()
+      event.stopPropagation()
+      if (cancel) onCancel()
+      else onSave(draft)
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [onCancel])
+  }, [draft, onCancel, onSave])
 
   const startDrag = (handle) => (event) => {
-    if (event.button !== 0) return
+    if (event.button !== 0 || dragRef.current !== null) return
     event.preventDefault()
     event.stopPropagation()
     dragRef.current = {
       handle,
+      pointerId: event.pointerId,
       startX: event.clientX,
       startY: event.clientY,
-      box: [...draft],
+      scrollLeft: viewerRef.current?.scrollLeft ?? 0,
+      scrollTop: viewerRef.current?.scrollTop ?? 0,
+      box: draft,
     }
-    const move = (moveEvent) => {
-      const drag = dragRef.current
-      if (drag === null) return
-      const dx = (moveEvent.clientX - drag.startX) / scaleValue
-      const dy = (moveEvent.clientY - drag.startY) / scaleValue
-      let [x0, y0, x1, y1] = drag.box
-      if (handle === 'move') {
-        x0 += dx
-        x1 += dx
-        y0 += dy
-        y1 += dy
-      } else {
-        if (handle.includes('w')) x0 += dx
-        if (handle.includes('e')) x1 += dx
-        if (handle.includes('n')) y0 += dy
-        if (handle.includes('s')) y1 += dy
-      }
-      const threshold = 6 / scaleValue
-      if (handle !== 'move') {
-        if (handle.includes('w')) x0 = nearestSnap(x0, targets.xs, threshold)
-        if (handle.includes('e')) x1 = nearestSnap(x1, targets.xs, threshold)
-        if (handle.includes('n')) y0 = nearestSnap(y0, targets.ys, threshold)
-        if (handle.includes('s')) y1 = nearestSnap(y1, targets.ys, threshold)
-      }
-      const next = normalize([Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1)])
-      setDraft(next)
-      const viewer = viewerRef.current
-      if (viewer !== null) {
-        const rect = viewer.getBoundingClientRect()
-        const margin = 38
-        if (moveEvent.clientY < rect.top + margin) viewer.scrollTop -= 14
-        else if (moveEvent.clientY > rect.bottom - margin) viewer.scrollTop += 14
-        if (moveEvent.clientX < rect.left + margin) viewer.scrollLeft -= 14
-        else if (moveEvent.clientX > rect.right - margin) viewer.scrollLeft += 14
-      }
+    event.currentTarget.setPointerCapture(event.pointerId)
+  }
+
+  const moveDrag = (event) => {
+    const drag = dragRef.current
+    if (drag === null || drag.pointerId !== event.pointerId) return
+    const viewer = viewerRef.current
+    if (viewer !== null) {
+      autoScroll(event.clientX, event.clientY)
     }
-    const end = () => {
-      dragRef.current = null
-      window.removeEventListener('pointermove', move)
-      window.removeEventListener('pointerup', end)
-      window.removeEventListener('pointercancel', end)
+    const dx = (event.clientX - drag.startX + (viewer?.scrollLeft ?? 0) - drag.scrollLeft) / scaleValue
+    const dy = (event.clientY - drag.startY + (viewer?.scrollTop ?? 0) - drag.scrollTop) / scaleValue
+    let [x0, y0, x1, y1] = drag.box
+    const { handle } = drag
+    if (handle === 'move') {
+      const moveX = clampNumber(dx, -x0, pageWidth - x1)
+      const moveY = clampNumber(dy, -y0, pageHeight - y1)
+      setDraft([x0 + moveX, y0 + moveY, x1 + moveX, y1 + moveY])
+      return
     }
-    window.addEventListener('pointermove', move)
-    window.addEventListener('pointerup', end)
-    window.addEventListener('pointercancel', end)
+    const minWidth = Math.min(x1 - x0, kind === 'equation' ? 6 : 8)
+    const minHeight = Math.min(y1 - y0, kind === 'equation' ? 4 : 8)
+    if (handle.includes('w')) x0 = clampNumber(x0 + dx, 0, x1 - minWidth)
+    if (handle.includes('e')) x1 = clampNumber(x1 + dx, x0 + minWidth, pageWidth)
+    if (handle.includes('n')) y0 = clampNumber(y0 + dy, 0, y1 - minHeight)
+    if (handle.includes('s')) y1 = clampNumber(y1 + dy, y0 + minHeight, pageHeight)
+    setDraft([x0, y0, x1, y1])
+  }
+
+  const endDrag = (event) => {
+    if (dragRef.current?.pointerId === event.pointerId) dragRef.current = null
   }
 
   return (
@@ -1989,22 +1989,24 @@ function FigureBoundsEditor({
           height: (draft[3] - draft[1]) * scaleValue,
         }}
         onPointerDown={startDrag('move')}
+        onPointerMove={moveDrag}
+        onLostPointerCapture={endDrag}
       >
-        {FIGURE_HANDLES.map(([name, left, top]) => (
+        {REGION_HANDLES.map(([name, left, top]) => (
           <div
             key={name}
             className="pmr-fig-editor-handle"
-            style={{ left: `${left}%`, top: `${top}%`, cursor: figureCursor(name) }}
+            style={{ left: `${left}%`, top: `${top}%`, cursor: regionCursor(name) }}
             onPointerDown={startDrag(name)}
           />
         ))}
       </div>
       <div className="pmr-fig-editor-actions">
-        <span className="pmr-fig-editor-hint">{tt('figure.adjustHint')}</span>
+        <span className="pmr-fig-editor-hint">{tt('region.adjustHint')}</span>
         <button
           type="button"
           className="pmr-btn pmr-btn-primary"
-          onClick={() => onSave(normalize(draft))}
+          onClick={() => onSave(draft)}
         >
           {tt('figure.save')}
         </button>
@@ -2028,6 +2030,7 @@ function EquationBlock({
   active,
   onLocate,
   onRemove,
+  onAdjust,
   onCopy,
   onNotify,
   saveOrdinal = 0,
@@ -2095,6 +2098,14 @@ function EquationBlock({
             aria-label={tt('equation.locate')}
           >
             <Icon name="search" size={12} />
+          </button>
+          <button
+            type="button"
+            onClick={() => onAdjust(equation)}
+            title={tt('equation.adjust')}
+            aria-label={tt('equation.adjust')}
+          >
+            <Icon name="crop" size={12} />
           </button>
           <button
             type="button"
@@ -2526,7 +2537,7 @@ export function PdfReaderPage({ t }) {
   const [equationRect, setEquationRect] = useState(null)
   const [figureSelectMode, setFigureSelectMode] = useState(false)
   const [figureRect, setFigureRect] = useState(null)
-  const [figureEdit, setFigureEdit] = useState(null)
+  const [regionEdit, setRegionEdit] = useState(null)
   const [translationErrors, setTranslationErrors] = useState({})
   const [searchQuery, setSearchQuery] = useState('')
   const [searchState, setSearchState] = useState(EMPTY_SEARCH)
@@ -2661,27 +2672,10 @@ export function PdfReaderPage({ t }) {
     Math.round(viewerWidth),
     renderNonce,
   ].join(':')
-  // Edges of every reconstructed text line, used to snap a manual figure box
-  // onto real content instead of a few pixels of whitespace.
-  const snapTargets = useMemo(() => {
-    const xs = new Set()
-    const ys = new Set()
-    // Atoms, not paragraphs: a table's rows are figure labels once classified,
-    // so paragraph lines would no longer describe where its cell edges are.
-    for (const atom of pageModel?.atoms ?? []) {
-      if (!Number.isFinite(atom.x) || !Number.isFinite(atom.y)) continue
-      xs.add(atom.x)
-      xs.add(atom.endX)
-      ys.add(atom.top)
-      ys.add(atom.bottom)
-    }
-    return { xs: [...xs], ys: [...ys] }
-  }, [pageModel])
-
   useEffect(() => {
     setFigureSelectMode(false)
     setFigureRect(null)
-    setFigureEdit(null)
+    setRegionEdit(null)
   }, [docFingerprint, pageIndex])
 
   useEffect(() => {
@@ -3635,7 +3629,7 @@ export function PdfReaderPage({ t }) {
     if (doc === null) return undefined
     const onKeyDown = (event) => {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return
-      if (figureEdit !== null || figureSelectMode) return
+      if (regionEdit !== null || figureSelectMode) return
       if (isEditableTarget(event.target)) return
       const key = event.key.toLowerCase()
       if (event.key === 'Escape') {
@@ -3679,7 +3673,7 @@ export function PdfReaderPage({ t }) {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [clearTextSelection, doc, figureEdit, figureSelectMode, goToPage, pageIndex])
+  }, [clearTextSelection, doc, regionEdit, figureSelectMode, goToPage, pageIndex])
 
   // Ctrl/Cmd+F belongs to the open document rather than the browser page, but
   // not while the user is typing in a note, the glossary, or another editor.
@@ -3930,7 +3924,7 @@ export function PdfReaderPage({ t }) {
           return {
             ...previous,
             added: previous.added.filter(
-              (entry) => overlapRatio(entry.bbox, equation.bbox) <= 0.3,
+              (entry) => !sameBox(entry.bbox, equation.manualBbox),
             ),
           }
         }
@@ -3988,28 +3982,50 @@ export function PdfReaderPage({ t }) {
     [commitPageOverrides, figures, notify, tt],
   )
 
-  const beginFigureEdit = useCallback(
-    (figure) => {
-      setFigureEdit({ figure, box: [...figure.bbox] })
+  const beginRegionEdit = useCallback(
+    (block) => {
+      setRegionEdit({ block, box: [...block.bbox] })
       setFigureSelectMode(false)
       setFigureRect(null)
       setEquationSelectMode(false)
       setEquationRect(null)
-      setActiveEquation(figure.id)
+      equationDragRef.current = null
+      figureDragRef.current = null
+      setActiveEquation(block.id)
       setActiveParagraph(null)
       clearTextSelection()
-      scrollToEquation(figure)
-      notify(tt('figure.adjustHint'))
+      scrollToEquation(block)
     },
-    [clearTextSelection, notify, scrollToEquation, tt],
+    [clearTextSelection, scrollToEquation],
   )
 
-  const saveFigureEdit = useCallback(
+  const saveRegionEdit = useCallback(
     (box) => {
-      const editing = figureEdit
-      if (editing === null) return
+      if (regionEdit === null) return
+      const block = regionEdit.block
+      const isEquation = block.type === 'equation'
+      if (isEquation && !pageModel?.atoms.some((atom) => atomInCrop(atom, box))) {
+        notify(tt('equation.emptyRegion'), 'error')
+        return
+      }
       commitPageOverrides((previous) => {
-        const figure = editing.figure
+        if (isEquation) {
+          const added = [...previous.added]
+          const index = added.findIndex((entry) => sameBox(entry.bbox, block.manualBbox))
+          if (index >= 0) {
+            const entry = added[index]
+            added[index] = {
+              ...entry,
+              bbox: box,
+              exact: true,
+              replaces: entry.replaces ?? block.bbox,
+            }
+          } else {
+            added.push({ bbox: box, exact: true, replaces: block.bbox })
+          }
+          return { ...previous, added }
+        }
+        const figure = block
         const manualFigures = [...previous.manualFigures]
         const index = manualFigures.findIndex((entry) =>
           figure.manualId
@@ -4027,10 +4043,10 @@ export function PdfReaderPage({ t }) {
         }
         return { ...previous, manualFigures }
       })
-      setFigureEdit(null)
-      notify(tt('figure.saved'))
+      setRegionEdit(null)
+      notify(tt(isEquation ? 'equation.saved' : 'figure.saved'))
     },
-    [commitPageOverrides, figureEdit, notify, tt],
+    [commitPageOverrides, notify, pageModel, regionEdit, tt],
   )
 
   const restoreFigure = useCallback(
@@ -4069,7 +4085,7 @@ export function PdfReaderPage({ t }) {
     setEquationSelectMode(true)
     setFigureSelectMode(false)
     setFigureRect(null)
-    setFigureEdit(null)
+    setRegionEdit(null)
     setActiveEquation(null)
     setActiveParagraph(null)
     clearTextSelection()
@@ -4087,7 +4103,7 @@ export function PdfReaderPage({ t }) {
     setFigureRect(null)
     setEquationSelectMode(false)
     setEquationRect(null)
-    setFigureEdit(null)
+    setRegionEdit(null)
     setActiveEquation(null)
     setActiveParagraph(null)
     clearTextSelection()
@@ -4200,16 +4216,11 @@ export function PdfReaderPage({ t }) {
       if (drag === null || pageModel === null) return
       figureDragRef.current = null
       const point = pagePointFromEvent(event)
-      const threshold = 6 / (currentScale > 0 ? currentScale : 1)
-      const x0 = nearestSnap(Math.min(drag.x0, point.x), snapTargets.xs, threshold)
-      const x1 = nearestSnap(Math.max(drag.x0, point.x), snapTargets.xs, threshold)
-      const y0 = nearestSnap(Math.min(drag.y0, point.y), snapTargets.ys, threshold)
-      const y1 = nearestSnap(Math.max(drag.y0, point.y), snapTargets.ys, threshold)
       const box = [
-        Math.min(x0, x1),
-        Math.min(y0, y1),
-        Math.max(x0, x1),
-        Math.max(y0, y1),
+        Math.min(drag.x0, point.x),
+        Math.min(drag.y0, point.y),
+        Math.max(drag.x0, point.x),
+        Math.max(drag.y0, point.y),
       ]
       setFigureRect(null)
       if (box[2] - box[0] < 8 || box[3] - box[1] < 8) {
@@ -4219,15 +4230,7 @@ export function PdfReaderPage({ t }) {
       setFigureSelectMode(false)
       addManualFigure(box)
     },
-    [
-      addManualFigure,
-      currentScale,
-      notify,
-      pageModel,
-      pagePointFromEvent,
-      snapTargets,
-      tt,
-    ],
+    [addManualFigure, notify, pageModel, pagePointFromEvent, tt],
   )
 
   const handleTextMouseUp = useCallback(
@@ -4552,12 +4555,24 @@ export function PdfReaderPage({ t }) {
     setReturnTarget(null)
   }, [docFingerprint])
 
-  const setTranslationFor = useCallback((targetPage, id, text) => {
+  const setTranslationFor = useCallback((targetPage, entry, value) => {
+    const { id, paragraph } = entry
+    const parts =
+      paragraph.block?.paragraph?.emphasizedText === undefined
+        ? undefined
+        : readBoldText(value).map((part) => ({
+            ...part,
+            text: restorePlaceholders(part.text, paragraph.placeholders),
+          }))
+    const text =
+      parts === undefined
+        ? restorePlaceholders(value, paragraph.placeholders)
+        : parts.map((part) => part.text).join('')
     setTranslations((previous) => ({
       ...previous,
       [targetPage]: {
         ...(previous[targetPage] ?? {}),
-        [id]: { text },
+        [id]: { text, parts },
       },
     }))
     setTranslationErrors((previous) => {
@@ -4631,11 +4646,7 @@ export function PdfReaderPage({ t }) {
             if (!force) {
               const cached = translationCacheRef.current.get(key)
               if (cached !== undefined) {
-                setTranslationFor(
-                  targetPage,
-                  entry.id,
-                  restorePlaceholders(cached, entry.paragraph.placeholders),
-                )
+                setTranslationFor(targetPage, entry, cached)
                 applied += 1
                 continue
               }
@@ -4674,11 +4685,7 @@ export function PdfReaderPage({ t }) {
             }
             const text = typeof item.text === 'string' ? item.text : entry.text
             translationCacheRef.current.set(key, text)
-            setTranslationFor(
-              targetPage,
-              entry.id,
-              restorePlaceholders(text, entry.paragraph.placeholders),
-            )
+            setTranslationFor(targetPage, entry, text)
             applied += 1
           }
         }
@@ -5859,7 +5866,8 @@ ${body}
               <button
                 type="button"
                 className={`pmr-btn pmr-eq-select-btn ${
-                  equationSelectMode ? 'pmr-btn-primary' : 'pmr-btn-ghost'
+                  equationSelectMode || regionEdit?.block.type === 'equation'
+                    ? 'pmr-btn-primary' : 'pmr-btn-ghost'
                 }`}
                 onClick={beginEquationSelection}
                 title={tt('equation.select')}
@@ -5872,7 +5880,8 @@ ${body}
               <button
                 type="button"
                 className={`pmr-btn pmr-eq-select-btn ${
-                  figureSelectMode || figureEdit !== null ? 'pmr-btn-primary' : 'pmr-btn-ghost'
+                  figureSelectMode || regionEdit?.block.type === 'figure'
+                    ? 'pmr-btn-primary' : 'pmr-btn-ghost'
                 }`}
                 onClick={beginFigureSelection}
                 title={tt('figure.select')}
@@ -6151,7 +6160,7 @@ ${body}
                               />
                             )),
                           )}
-                        {activeOverlayBlock !== undefined && (
+                        {activeOverlayBlock !== undefined && regionEdit === null && (
                           <div
                             className="pmr-hl pmr-eq-hl"
                             style={{
@@ -6228,17 +6237,19 @@ ${body}
                       )}
                     </div>
                   )}
-                  {figureEdit !== null && pageSize !== null && (
-                    <FigureBoundsEditor
+                  {regionEdit !== null && pageSize !== null && (
+                    <RegionBoundsEditor
+                      key={regionEdit.block.id}
                       tt={tt}
-                      box={figureEdit.box}
+                      box={regionEdit.box}
                       scale={currentScale}
                       pageWidth={pageSize.width / currentScale}
                       pageHeight={pageSize.height / currentScale}
-                      targets={snapTargets}
+                      kind={regionEdit.block.type}
                       viewerRef={viewerRef}
-                      onSave={saveFigureEdit}
-                      onCancel={() => setFigureEdit(null)}
+                      autoScroll={autoScrollViewer}
+                      onSave={saveRegionEdit}
+                      onCancel={() => setRegionEdit(null)}
                     />
                   )}
                   {renderState === 'loading' && (
@@ -6534,6 +6545,7 @@ ${body}
                             active={activeEquation === block.id}
                             onLocate={focusEquation}
                             onRemove={removeEquation}
+                            onAdjust={beginRegionEdit}
                             onCopy={copyText}
                             onNotify={notify}
                             saveOrdinal={saveOrdinals.get(block.id) ?? 0}
@@ -6555,7 +6567,7 @@ ${body}
                             active={activeEquation === block.id}
                             onLocate={focusEquation}
                             onRemove={removeFigure}
-                            onAdjust={beginFigureEdit}
+                            onAdjust={beginRegionEdit}
                             onRestore={restoreFigure}
                             onCopy={copyText}
                             onNotify={notify}

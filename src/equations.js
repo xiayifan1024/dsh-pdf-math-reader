@@ -251,6 +251,18 @@ export function atomBox(atom) {
   return [atom.x, atom.top, atom.endX, atom.bottom]
 }
 
+export function atomInCrop(atom, crop) {
+  const box = atomBox(atom)
+  const area = boxArea(box)
+  const x = (box[0] + box[2]) / 2
+  const y = (box[1] + box[3]) / 2
+  return (
+    atom.text.trim() !== '' && area > 0 &&
+    x >= crop[0] && x <= crop[2] && y >= crop[1] && y <= crop[3] &&
+    intersectionArea(box, crop) >= area * 0.5
+  )
+}
+
 export function dominantFont(atoms) {
   const counts = new Map()
   for (const atom of atoms) {
@@ -683,21 +695,38 @@ function applyOverrides(equations, atoms, overrides, bodySize, pageWidth) {
       Math.max(raw[1], raw[3]),
     ]
     if (box[2] - box[0] < 2 || box[3] - box[1] < 2) continue
+    const exact = entry.exact === true
     const items = atoms.filter((atom) => {
+      if (exact) return atomInCrop(atom, box)
       if (atom.text.trim() === '') return false
-      const atomArea = boxArea(atomBox(atom))
-      if (atomArea <= 0) return false
-      if (intersectionArea(box, atomBox(atom)) < atomArea * 0.45) return false
-      const centerX = (atom.x + atom.endX) / 2
-      const centerY = (atom.top + atom.bottom) / 2
-      return (
-        (centerX >= box[0] && centerX <= box[2] && centerY >= box[1] && centerY <= box[3]) ||
-        intersectionArea(box, atomBox(atom)) >= atomArea * 0.45
-      )
+      const bounds = atomBox(atom)
+      const area = boxArea(bounds)
+      return area > 0 && intersectionArea(box, bounds) >= area * 0.45
     })
     if (items.length === 0) continue
-    output = output.filter((equation) => overlapRatio(box, equation.box) <= 0.25)
     const numbers = items.filter((atom) => isEquationNumber(atom.text))
+    if (exact) {
+      let replaced
+      let best = 0.25
+      for (const equation of output) {
+        if (equation.detectionSource === 'manual') continue
+        const match = iou(entry.replaces ?? box, equation.box)
+        if (match <= best) continue
+        best = match
+        replaced = equation
+      }
+      output = output.filter((equation) => equation !== replaced)
+      output.push({
+        items,
+        box,
+        manualBbox: box,
+        exact,
+        equationNumbers: numbers.length > 0 ? numbers : replaced?.equationNumbers,
+        detectionSource: 'manual',
+      })
+      continue
+    }
+    output = output.filter((equation) => overlapRatio(box, equation.box) <= 0.25)
     let expanded = unionBox([box, ...items.map(atomBox)])
     if (numbers.length === 0) {
       const centerY = (box[1] + box[3]) / 2
@@ -717,6 +746,7 @@ function applyOverrides(equations, atoms, overrides, bodySize, pageWidth) {
     output.push({
       items,
       box: expanded,
+      manualBbox: box,
       equationNumbers: numbers,
       detectionSource: 'manual',
     })
@@ -790,19 +820,19 @@ export function analyzeEquations(atoms, options = {}) {
     const sorted = [...equation.items].sort((left, right) => left.index - right.index)
     const number = equation.equationNumbers?.[0]?.text ?? null
     const padding = Math.max(1.2, bodySize * 0.18)
-    const bbox = expandBox(equation.box, padding, pageWidth, pageHeight)
-    // The readable crop excludes a right-aligned equation number with its wide
-    // gutter. The number is rendered separately in the block header, while the
-    // full bbox still drives highlighting and correction matching.
+    const bbox = equation.exact ? equation.box : expandBox(equation.box, padding, pageWidth, pageHeight)
+    // Automatic crops omit the number's gutter. A saved edit uses the exact
+    // same box for the page highlight, preview and export.
     const content = sorted.filter((atom) => !isEquationNumber(atom.text))
     const imageBbox =
-      content.length === 0
+      equation.exact || content.length === 0
         ? bbox
         : expandBox(unionBox(content.map(atomBox)), padding, pageWidth, pageHeight)
     return {
       items: sorted,
       bbox,
       imageBbox,
+      manualBbox: equation.manualBbox,
       equationNumber: number === null ? null : number,
       detectionSource: equation.detectionSource ?? 'automatic',
       sourceItemIds: [

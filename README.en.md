@@ -104,8 +104,8 @@ same panel.
   translation.
 - Clicking an equation block locates and highlights the source region; long equations scroll
   horizontally and can be viewed enlarged.
-- When automatic detection is wrong, use **Select equation** in the toolbar to draw a box around the
-  full region, or choose **Not an equation** on the card to undo a false positive. Corrections are
+- Use **Select equation** in the toolbar to box a missed equation. On an existing card, use
+  **Adjust equation bounds** to resize the crop or **Not an equation** to dismiss a false positive. Corrections are
   persisted per **document fingerprint + page number** and stay in effect after reopening the
   document; automatic detection can also be restored per page.
 - Inline math is replaced with unique `⟦MATH_001⟧` placeholders in translation requests; the
@@ -155,9 +155,9 @@ and the equation number is shown separately in the card title.
   controls; closing the viewer cancels an unfinished export.
 - Both PNG and image-only PDF rendering are limited to 32 million pixels and 8192 pixels per side,
   so oversized crops may use a lower resolution. Existing raster images cannot gain detail.
-- The toolbar's **Select figure** draws a complete figure/table region (auto-scrolling at the
-  window edge, snapping to text-line edges). **Adjust bounds** on a card provides eight handles;
-  saving updates the card, the viewer and exported images.
+- Use **Select figure** in the toolbar to draw a figure or table region. The page scrolls when
+  dragging near the window edge. **Adjust bounds** on a card provides eight handles. The card,
+  enlarged view and exported image use the saved bounds.
 - A false positive can be dismissed with **Not a figure**, returning its text to the body flow.
   Manual regions and bounds persist per **document fingerprint + page number**. Each correction can
   be restored individually, and the whole page can be reset to auto-detection.

@@ -16,9 +16,9 @@
 
 import {
   atomBox,
+  atomInCrop,
   boxArea,
   buildTextRows,
-  intersectionArea,
   overlapRatio,
   unionBox,
 } from './equations.js'
@@ -937,13 +937,13 @@ export function classifyRegions(atoms, regions, options = {}) {
  * Attach text atoms to the artwork that contains them and group them into
  * label lines.
  *
- * Attribution works on visual rows, not single atoms: a row whose text mostly
- * falls inside a figure (a chart's tick labels, a diagram's header) belongs to
- * the figure even when its last token spills a few points past the artwork
- * edge. Rows outside the figure keep flowing into paragraphs.
+ * For automatically detected figures, row alignment helps identify labels
+ * near the artwork, and each label must also overlap its horizontal span.
+ * Manual regions only claim text inside the saved box.
  *
  * Returns `{figures, atomIds}`. Each figure keeps its artwork box, the union
- * box of artwork and labels, the label lines and the nearest caption below.
+ * box of artwork and labels (or the exact manual box), the label lines and the
+ * nearest caption below.
  */
 export function assignFigureLabels(atoms, regions, options = {}) {
   const bodySize = Number.isFinite(options.bodySize) ? options.bodySize : 10
@@ -972,20 +972,30 @@ export function assignFigureLabels(atoms, regions, options = {}) {
     // A caption is prose that names the figure or table; it must stay
     // translatable.
     if (captionRows.has(textRow) || captionOf(textRow.text) !== null) continue
+    // A manual crop is authoritative in both axes, even if the text stream
+    // grouped its labels and a neighboring column into the same row.
+    const remaining = items.filter((atom) => {
+      const index = areas.findIndex(
+        (region) => region.source === 'manual' && atomInCrop(atom, region.bbox),
+      )
+      if (index < 0) return true
+      owners[index].push(atom)
+      return false
+    })
     let best = -1
     let bestRatio = 0
+    let bestItems = []
     for (let index = 0; index < areas.length; index += 1) {
+      if (areas[index].source === 'manual' || remaining.length === 0) continue
       const region = areas[index].bbox
-      const left = region[0] - marginX
-      const right = region[2] + marginX
-      let inside = 0
-      for (const atom of items) {
+      const inside = remaining.filter((atom) => {
         const box = atomBox(atom)
-        const centerX = (box[0] + box[2]) / 2
+        const horizontalOverlap = Math.min(box[2], region[2]) - Math.max(box[0], region[0])
+        if (horizontalOverlap <= 0 || box[0] < region[0] - marginX ||
+            box[2] > region[2] + marginX) {
+          return false
+        }
         const centerY = (box[1] + box[3]) / 2
-        const coverage = intersectionArea(box, [left, region[1], right, region[3]]) / boxArea(box)
-        const centerInside =
-          centerX >= left && centerX <= right && centerY >= region[1] && centerY <= region[3]
         // A figure title sits a line above its own artwork. Horizontal overlap
         // plus a small vertical gap is enough; requiring box intersection would
         // demand a margin as tall as the text itself.
@@ -994,21 +1004,17 @@ export function assignFigureLabels(atoms, regions, options = {}) {
           region[1] - box[3],
           box[1] - region[3],
         )
-        const horizontalOverlap =
-          Math.min(box[2], right) - Math.max(box[0], left)
-        const alignedAboveOrBelow =
-          verticalGap <= marginY && horizontalOverlap >= (box[2] - box[0]) * 0.5
-        if (coverage >= 0.5 || centerInside || alignedAboveOrBelow) {
-          inside += 1
-        }
-      }
-      const ratio = inside / items.length
+        return horizontalOverlap >= (box[2] - box[0]) * 0.5 &&
+          ((centerY >= region[1] && centerY <= region[3]) || verticalGap <= marginY)
+      })
+      const ratio = inside.length / remaining.length
       if (ratio > bestRatio) {
         bestRatio = ratio
         best = index
+        bestItems = inside
       }
     }
-    if (best >= 0 && bestRatio >= row) owners[best].push(...items)
+    if (best >= 0 && bestRatio >= row) owners[best].push(...bestItems)
   }
 
   for (let index = 0; index < areas.length; index += 1) {
@@ -1016,7 +1022,9 @@ export function assignFigureLabels(atoms, regions, options = {}) {
     const kind = region.kind === 'table' ? 'table' : 'figure'
     const labels = labelLines(owners[index], bodySize)
     const kept = labels.filter((line) => captionOf(line.text) === null)
-    const bbox = unionBox([region.bbox, ...kept.map((line) => line.bbox)])
+    const bbox = region.source === 'manual'
+      ? region.bbox
+      : unionBox([region.bbox, ...kept.map((line) => line.bbox)])
     const caption =
       region.caption ??
       findCaption(rows, bbox, kind === 'table' ? TABLE_CAPTION_RE : FIGURE_CAPTION_RE)
