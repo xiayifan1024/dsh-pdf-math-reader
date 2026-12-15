@@ -4,6 +4,7 @@
  * The Host serves only the final `client.js`; React and the JSX runtime stay in
  * the Harness browser module table as externals.
  */
+import { readFileSync } from 'node:fs'
 import { build } from 'esbuild'
 import { readFile, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
@@ -15,7 +16,26 @@ const bodyFile = join(root, '.build', 'client-body.js')
 const output = join(root, 'client.js')
 const packageName = 'dsh-pdf-math-reader'
 
+// The host serves only client.js. Embed WOFF2 and scope styles to the bubble.
+const dist = join(root, 'node_modules', 'katex', 'dist')
+const mathCss = readFileSync(join(dist, 'katex.min.css'), 'utf8')
+  .replace(/src:url\((fonts\/[\w-]+\.woff2)\)[^}]+/g, (_, file) => {
+    const data = readFileSync(join(dist, file)).toString('base64')
+    return 'src:url(data:font/woff2;base64,' + data + ') format("woff2")'
+  })
+  .replaceAll('KaTeX_', 'PMR_KaTeX_')
+  .replace(/([^{}]+)\{/g, (match, selectors) => {
+    if (selectors.startsWith('@')) return match
+    return selectors.split(',').map((selector) =>
+      selector === 'body' ? '.pmr-markdown' : '.pmr-markdown ' + selector
+    ).join(',') + '{'
+  })
+if (mathCss.includes('url(fonts/') || !mathCss.includes('data:font/woff2')) {
+  throw new Error('Could not embed KaTeX fonts')
+}
+
 await build({
+  define: { PMR_MATH_CSS: JSON.stringify(mathCss) },
   entryPoints: [entry],
   outfile: bodyFile,
   bundle: true,

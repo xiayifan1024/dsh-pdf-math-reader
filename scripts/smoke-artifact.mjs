@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 const code = await readFile(new URL('../client.js', import.meta.url), 'utf8')
 let definition
 const window = { __ModuleLoader__: { load(value) { definition = value } } }
-const sandbox = { window, console, setTimeout, clearTimeout, URL, Blob, fetch, document: {}, navigator: {} }
+const sandbox = { window, console, setTimeout, clearTimeout, URL, Blob, fetch, document: { compatMode: 'CSS1Compat' }, navigator: {} }
 vm.runInNewContext(code, sandbox, { filename: 'client.js' })
 assert.equal(definition.id, 'dsh-pdf-math-reader')
 const React = {

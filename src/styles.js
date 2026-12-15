@@ -1,4 +1,5 @@
-export const CSS = String.raw`
+const mathCss = typeof PMR_MATH_CSS === 'string' ? PMR_MATH_CSS : ''
+export const CSS = mathCss + String.raw`
 .pmr-root {
   position: relative;
   display: flex;
@@ -729,6 +730,33 @@ export const CSS = String.raw`
 }
 .pmr-msg.is-user .pmr-msg-body { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 9%, var(--dsw-alias-bg-base)); border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 24%, var(--dsw-alias-border-l1)); }
 .pmr-msg-loading { display: flex; align-items: center; gap: 6px; color: var(--dsw-alias-label-secondary); }
+.pmr-msg-body.pmr-markdown { box-sizing: border-box; min-width: 0; white-space: normal; line-height: 1.7; }
+.pmr-markdown :is(p, pre, blockquote, ul, ol, table) { margin: .65em 0; }
+.pmr-markdown :is(h1, h2, h3, h4, h5, h6) { font-size: 1.1em; margin: 1em 0 .4em; }
+.pmr-markdown :is(ul, ol) { padding-left: 1.65em; }
+.pmr-markdown ul { list-style: disc; }
+.pmr-markdown ol { list-style: decimal; }
+.pmr-markdown blockquote { padding-left: .8em; border-left: 3px solid var(--dsw-alias-border-l2); }
+.pmr-markdown a { color: var(--dsw-alias-brand-primary); text-decoration: underline; }
+.pmr-markdown :is(pre, code, th) { background: color-mix(in srgb, currentColor 7%, transparent); }
+.pmr-markdown code { padding: .1em .25em; border-radius: 3px; }
+.pmr-markdown pre { padding: .65em; border-radius: 5px; white-space: pre; }
+.pmr-markdown pre code { padding: 0; background: transparent; }
+.pmr-markdown :is(pre, table, .katex-display) { display: block; max-width: 100%; overflow-x: auto; }
+.pmr-markdown table { border-collapse: collapse; }
+.pmr-markdown :is(th, td) { padding: .3em .6em; border: 1px solid var(--dsw-alias-border-l1); }
+.pmr-markdown .katex-display { margin: .5em 0; padding: .25em 0; }
+.pmr-markdown .katex-display > .katex { width: max-content; min-width: 100%; }
+.pmr-markdown .katex { font-size: 1.12em; overflow-wrap: normal; }
+.pmr-markdown :not(.katex-display) > .katex {
+  display: inline-block;
+  max-width: 100%;
+  overflow-x: auto;
+  vertical-align: middle;
+  padding: .12em 0;
+}
+.pmr-markdown > :first-child { margin-top: 0; }
+.pmr-markdown > :last-child { margin-bottom: 0; }
 .pmr-chat-compose { flex: 0 0 auto; display: flex; gap: 7px; align-items: flex-end; padding: 8px 10px; border-top: 1px solid var(--dsw-alias-border-l1); }
 .pmr-chat-compose .pmr-textarea { min-height: 56px; flex: 1 1 auto; resize: vertical; }
 .pmr-chat-compose .pmr-btn { height: 30px; flex: 0 0 auto; }

@@ -64,6 +64,14 @@ import { restorePlaceholders } from '../lib/placeholders.js'
 import { createZip, dataUrlToBytes } from './zip'
 import { en, translate, zh } from './locales'
 import { CSS } from './styles'
+import { renderChatMarkdown } from './chat-markdown.js'
+
+function AssistantMessage({ content }) {
+  const html = useMemo(() => renderChatMarkdown(content), [content])
+  return (
+    <div className="pmr-msg-body pmr-markdown" dangerouslySetInnerHTML={{ __html: html }} />
+  )
+}
 
 const SETTINGS_KEY = 'pdf-math-reader.settings.v1'
 const NOTES_KEY = 'pdf-math-reader.notes.v1'
@@ -6908,7 +6916,11 @@ ${body}
                           <div className="pmr-msg-role">
                             {message.role === 'user' ? 'You' : 'AI'}
                           </div>
-                          <div className="pmr-msg-body">{message.content}</div>
+                          {message.role === 'assistant' ? (
+                            <AssistantMessage content={message.content} />
+                          ) : (
+                            <div className="pmr-msg-body">{message.content}</div>
+                          )}
                           {message.truncated && (
                             <div className="pmr-help" role="status">
                               {tt('reading.truncated')}
