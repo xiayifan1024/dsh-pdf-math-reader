@@ -25023,8 +25023,6 @@ var PdfMathReaderPlugin = (() => {
 .pmr-root *, .pmr-root *::before, .pmr-root *::after { box-sizing: border-box; }
 .pmr-root button, .pmr-root input, .pmr-root select, .pmr-root textarea { font: inherit; }
 .pmr-root button { color: var(--dsw-alias-label-primary); -webkit-tap-highlight-color: transparent; }
-.pmr-root .pmr-btn-primary { color: #fff; }
-.pmr-root .pmr-btn-primary:hover { color: #fff; }
 
 .pmr-topbar {
   display: flex;
@@ -25084,15 +25082,15 @@ var PdfMathReaderPlugin = (() => {
 .pmr-seg button:focus-visible {
   outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px;
 }
-.pmr-btn-primary {
+.pmr-root .pmr-btn-primary {
   background: var(--dsw-alias-brand-primary);
-  color: #fff;
+  color: var(--dsw-alias-bg-base);
   border: 1px solid transparent;
   height: 30px;
   padding: 0 12px;
   font-weight: 600;
 }
-.pmr-btn-primary:hover { filter: brightness(1.06); background: var(--dsw-alias-brand-primary); }
+.pmr-root .pmr-btn-primary:hover { filter: brightness(1.06); }
 .pmr-btn-ghost { border: 1px solid var(--dsw-alias-border-l1); }
 .pmr-btn-danger { color: var(--dsw-alias-state-error-primary); }
 .pmr-divider { width: 1px; height: 22px; background: var(--dsw-alias-border-l1); margin: 0 2px; }
@@ -25601,7 +25599,7 @@ var PdfMathReaderPlugin = (() => {
   padding: 0 4px;
   border-radius: 8px;
   background: var(--dsw-alias-brand-primary);
-  color: #fff;
+  color: var(--dsw-alias-bg-base);
   font-size: 9px;
   font-weight: 600;
   display: grid;

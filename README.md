@@ -172,47 +172,37 @@
 
 ### 安装到 DSH
 
-`--profile` 填**你平时启动的那个 profile**。profile 名就是 `~/.dsh/profiles/` 下的目录名
-（Windows 上是 `%USERPROFILE%\.dsh\profiles\`）：
+**从 GitHub 安装前，请先安装 Git。** 如果电脑上还没有 Git，请前往 [Git 官网](https://git-scm.com/downloads) 下载并安装，然后重新打开 DSH。已安装 Git 的用户可以直接按下面的步骤操作。
 
-| 启动方式 | `--profile` 填什么 |
-|---|---|
-| DSH Desktop 桌面应用 | `desktop` |
-| 命令行 `dsh web` 打开 Web UI | `web` |
-| 想和日常环境隔离 | 自定义名字，如 `reader`，之后用 `dsh --profile reader web` 启动 |
+1. 打开平时使用的 DSH，在左侧栏点击 **「插件」**，再点击右上角的 **「＋ 添加插件」**。
+2. 将下面这行地址完整复制到输入框中，保留开头的 `github:`。
 
-插件只对安装它的 profile 生效：装进 `web` 不会出现在桌面应用里，反之亦然；命令里的名字也要和
-启动时用的名字一致。不确定有哪些 profile，看一眼上面的目录即可。
+   ```text
+   github:xiayifan1024/dsh-pdf-math-reader
+   ```
 
-推荐直接从 GitHub 安装：
+3. 点击 **「安装」**。安装完成后，点击左侧栏的 **「PDF 阅读」**，拖入一份 PDF 即可开始阅读。
+
+<p align="center">
+  <img src="docs/dsh-plugin-install.png" alt="在 DSH 的「添加插件」窗口粘贴仓库地址，点击底部的「安装」" width="76%">
+</p>
+
+**没看到「PDF 阅读」？** 桌面版请重启 DSH，网页版请按 `Ctrl+Shift+R` 强制刷新。桌面版和网页版默认使用不同的配置，如果两边都要用，请分别安装。
+
+<details>
+<summary>其他安装方式（命令行或本地目录）</summary>
+
+**命令行安装**适用于已配置 DSH 命令行工具的用户。桌面版运行以下命令。
 
 ```bash
 dsh plugin --profile desktop add github:xiayifan1024/dsh-pdf-math-reader
 ```
 
-也可以克隆仓库后使用本地 bundle（界面里的 Plugin Manager 作用于当前运行的 profile，不需要再写
-profile 名）：
+如果平时用 `dsh web` 启动网页版，将 `desktop` 换成 `web`。如果启动时指定了 `--profile`，安装时请使用相同的名称。
 
-```text
-plugin_manager install_bundle target=<本仓库绝对路径>
-```
+**从本地目录安装**时，在「添加插件」窗口中填入本项目所在文件夹的完整路径，例如 `D:\plugins\dsh-pdf-math-reader`，然后点击「安装」。
 
-例如：
-
-```text
-plugin_manager install_bundle target=D:\plugins\dsh-pdf-math-reader
-```
-
-安装成功后，侧边栏会出现「PDF 阅读」图标。若安装前 Web UI 已经打开，请刷新页面
-（`Ctrl+Shift+R`）以加载新的客户端 bundle。
-
-首次打开面板时，插件会请求：
-
-```text
-GET /pdf-reader/api/health
-```
-
-确认模型服务、provider、model 与请求限制。
+</details>
 
 ### 更新
 

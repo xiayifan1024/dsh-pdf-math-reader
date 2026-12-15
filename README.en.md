@@ -213,48 +213,37 @@ and the caption remains a normal translatable paragraph.
 
 ### Installing in DSH
 
-`--profile` is the profile you actually boot. A profile name is a directory under
-`~/.dsh/profiles/` (`%USERPROFILE%\.dsh\profiles\` on Windows):
+**Installing from GitHub requires Git.** If you already have Git, skip to step 1. Otherwise, [download and install Git](https://git-scm.com/downloads), then reopen DSH.
 
-| How you start DSH | What `--profile` takes |
-|---|---|
-| DSH Desktop app | `desktop` |
-| `dsh web` on the command line | `web` |
-| Keeping the reader separate from your daily setup | any name, e.g. `reader`, then start with `dsh --profile reader web` |
+1. Open the version of DSH you normally use. Click **Plugins** in the sidebar, then **+ Add plugin** in the upper-right corner.
+2. Copy the entire line below, including the `github:` prefix, and paste it into the text box.
 
-The plugin only loads in the profile it was installed into: installed into `web`, it will not appear
-in the desktop app, and vice versa. The name in the command must match the name you start DSH with.
-If you are unsure which profiles exist, list that directory.
+   ```text
+   github:xiayifan1024/dsh-pdf-math-reader
+   ```
 
-Installing directly from GitHub is recommended:
+3. Click **Install**. Once installation finishes, click **PDF reader** in the sidebar and drag a PDF into the reader.
+
+<p align="center">
+  <img src="docs/dsh-plugin-install.png" alt="The Add plugin dialog in the Chinese DSH interface, with the repository address entered and the Install button at the bottom" width="76%">
+</p>
+
+**Can't find PDF reader?** Restart DSH Desktop or press `Ctrl+Shift+R` to refresh the Web UI. Desktop and Web use separate profiles by default. If you use both, install the plugin in each one.
+
+<details>
+<summary>Other installation options (command line or local folder)</summary>
+
+**Command line** — If you have the DSH command-line tool set up, run the following command for DSH Desktop.
 
 ```bash
 dsh plugin --profile desktop add github:xiayifan1024/dsh-pdf-math-reader
 ```
 
-You can also clone the repository and install the local bundle (the in-app Plugin Manager acts on the
-running profile, so there is no profile name to pass):
+If you start the Web UI with `dsh web`, replace `desktop` with `web`. If you start DSH with a custom `--profile`, use that same profile name when installing.
 
-```text
-plugin_manager install_bundle target=<absolute path to this repository>
-```
+**Local folder** — In the **Add plugin** dialog, enter the full path to the project folder (for example, `D:\plugins\dsh-pdf-math-reader`) and click **Install**.
 
-For example:
-
-```text
-plugin_manager install_bundle target=D:\plugins\dsh-pdf-math-reader
-```
-
-After installation a "PDF reader" icon appears in the sidebar. If the Web UI was already open,
-refresh the page (`Ctrl+Shift+R`) to load the new client bundle.
-
-When the panel is opened for the first time, the plugin requests:
-
-```text
-GET /pdf-reader/api/health
-```
-
-to confirm the model service, provider, model and request limits.
+</details>
 
 ### Updating
 
