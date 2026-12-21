@@ -305,6 +305,7 @@ and the `dsh.profile.bundles` entry together, or use `remove_bundle` in the Plug
 |---|---|
 | Previous / next page | `←` / `→`, or `A` / `D` |
 | Scroll the current page up / down | `↑` / `↓` |
+| Translate the current page or retranslate it if already translated | `T` |
 | Open document search | `Ctrl` / `Cmd` + `F` |
 | Wheel paging | Keep scrolling after reaching the top / bottom; 1-second cooldown |
 | Clear paragraph highlight, selection and equation box | `Esc` |

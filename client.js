@@ -24651,7 +24651,7 @@ var PdfMathReaderPlugin = (() => {
     "status.model": "{provider} \xB7 {model}",
     "status.page": "{page} / {total}",
     "status.zoom": "{percent}%",
-    "status.shortcuts": "\u2190/\u2192 \u7FFB\u9875 \xB7 \u2191/\u2193 \u6EDA\u52A8",
+    "status.shortcuts": "\u2190/\u2192 \u7FFB\u9875 \xB7 \u2191/\u2193 \u6EDA\u52A8 \xB7 T \u7FFB\u8BD1\u672C\u9875",
     "settings.title": "\u9605\u8BFB\u4E0E\u7FFB\u8BD1\u8BBE\u7F6E",
     "settings.target": "\u76EE\u6807\u8BED\u8A00",
     "settings.glossary": "\u672F\u8BED\u8868",
@@ -24937,7 +24937,7 @@ var PdfMathReaderPlugin = (() => {
     "status.model": "{provider} \xB7 {model}",
     "status.page": "{page} / {total}",
     "status.zoom": "{percent}%",
-    "status.shortcuts": "\u2190/\u2192 pages \xB7 \u2191/\u2193 scroll",
+    "status.shortcuts": "\u2190/\u2192 pages \xB7 \u2191/\u2193 scroll \xB7 T translate page",
     "settings.title": "Reading and translation settings",
     "settings.target": "Target language",
     "settings.glossary": "Glossary",
@@ -50458,6 +50458,28 @@ $$`),
       translatePageInternal,
       tt
     ]);
+    (0, import_react2.useEffect)(() => {
+      if (doc === null || pageBusy || paragraphs.length === 0 || regionEdit !== null || figureSelectMode || equationSelectMode || settingsOpen || exportOpen || skillsOpen || searchOverlayOpen) return void 0;
+      const onKeyDown = (event) => {
+        if (event.defaultPrevented || event.repeat || event.isComposing || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || event.key.toLowerCase() !== "t" || isEditableTarget(event.target)) return;
+        event.preventDefault();
+        translateCurrentPage();
+      };
+      window.addEventListener("keydown", onKeyDown);
+      return () => window.removeEventListener("keydown", onKeyDown);
+    }, [
+      doc,
+      pageBusy,
+      paragraphs.length,
+      regionEdit,
+      figureSelectMode,
+      equationSelectMode,
+      settingsOpen,
+      exportOpen,
+      skillsOpen,
+      searchOverlayOpen,
+      translateCurrentPage
+    ]);
     const retryUnit = (0, import_react2.useCallback)(
       (unit) => {
         if (!pageModel || pageBusy || unit === void 0) return;
@@ -51409,6 +51431,8 @@ ${body}
                     type: "button",
                     className: "pmr-btn pmr-btn-primary",
                     onClick: translateCurrentPage,
+                    "aria-keyshortcuts": "T",
+                    title: `${hasPageTranslation ? tt("action.retranslatePage") : tt("action.translatePage")} (T)`,
                     disabled: paragraphs.length === 0 || pageBusy || progress?.running,
                     children: [
                       pageBusy ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-spinner" }) : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(Icon, { name: "languages", size: 14 }),

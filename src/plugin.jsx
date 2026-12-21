@@ -4770,6 +4770,29 @@ export function PdfReaderPage({ t }) {
     tt,
   ])
 
+  useEffect(() => {
+    if (
+      doc === null || pageBusy || paragraphs.length === 0 ||
+      regionEdit !== null || figureSelectMode || equationSelectMode ||
+      settingsOpen || exportOpen || skillsOpen || searchOverlayOpen
+    ) return undefined
+
+    const onKeyDown = (event) => {
+      if (
+        event.defaultPrevented || event.repeat || event.isComposing ||
+        event.metaKey || event.ctrlKey || event.altKey || event.shiftKey ||
+        event.key.toLowerCase() !== 't' || isEditableTarget(event.target)
+      ) return
+      event.preventDefault()
+      translateCurrentPage()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [
+    doc, pageBusy, paragraphs.length, regionEdit, figureSelectMode, equationSelectMode,
+    settingsOpen, exportOpen, skillsOpen, searchOverlayOpen, translateCurrentPage,
+  ])
+
   const retryUnit = useCallback(
     (unit) => {
       if (!pageModel || pageBusy || unit === undefined) return
@@ -5856,6 +5879,8 @@ ${body}
                 type="button"
                 className="pmr-btn pmr-btn-primary"
                 onClick={translateCurrentPage}
+                aria-keyshortcuts="T"
+                title={`${hasPageTranslation ? tt('action.retranslatePage') : tt('action.translatePage')} (T)`}
                 disabled={paragraphs.length === 0 || pageBusy || progress?.running}
               >
                 {pageBusy ? <span className="pmr-spinner" /> : <Icon name="languages" size={14} />}
