@@ -11,6 +11,8 @@
  * every page in memory while a short one keeps its rasters.
  */
 
+import { perfSessionId, recordPerfGauge, recordPerfGaugeFor } from './perf.js'
+
 export const MODEL_CACHE_PAGES = 12
 export const TEXT_CACHE_PAGES = 12
 // Three rasters cover "previous, current, next" while the byte budget keeps a
@@ -91,6 +93,11 @@ export function readText(meta, pageIndex) {
   return readCached(meta?.textCache, pageIndex)
 }
 
+/** Read text without changing its LRU position (used by background scans). */
+export function peekText(meta, pageIndex) {
+  return meta?.textCache?.get?.(pageIndex)
+}
+
 export function writeText(meta, pageIndex, textContent) {
   return writeCached(meta?.textCache, pageIndex, textContent, TEXT_CACHE_PAGES)
 }
@@ -116,6 +123,10 @@ function rasterBytes(store) {
   let bytes = 0
   for (const entry of store.values()) bytes += entry.bytes
   return bytes
+}
+
+export function rasterCacheBytes(meta) {
+  return rasterBytes(meta?.bitmapCache ?? new Map())
 }
 
 export function readRaster(meta, pageIndex) {
@@ -158,7 +169,7 @@ export function rasterFitsBudget(pixelWidth, pixelHeight) {
  *
  * Entries without a `version` are accepted in write order.
  */
-export function writeRaster(meta, pageIndex, entry) {
+export function writeRaster(meta, pageIndex, entry, options = {}) {
   const store = meta?.bitmapCache
   if (store === undefined) return undefined
   const sized = {
@@ -193,8 +204,13 @@ export function writeRaster(meta, pageIndex, entry) {
     const oldest = store.keys().next().value
     if (oldest === undefined || oldest === pageIndex) break
     releaseRaster(store.get(oldest))
-    store.delete(oldest)
+      store.delete(oldest)
   }
+  recordPerfGaugeFor(
+    options.perfEpoch ?? perfSessionId(),
+    'cacheBytes',
+    rasterBytes(store),
+  )
   return sized
 }
 
@@ -211,4 +227,5 @@ export function disposeCaches(meta) {
   meta.figureCache?.clear?.()
   meta.textTasks?.clear?.()
   meta.figureTasks?.clear?.()
+  recordPerfGauge('cacheBytes', 0)
 }

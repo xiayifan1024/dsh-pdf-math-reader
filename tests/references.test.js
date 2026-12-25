@@ -544,3 +544,126 @@ test('extracts the Attention reference list from the fixture', async () => {
     await document.destroy()
   }
 })
+
+test('the fixture scan reads every page at most once', async () => {
+  const document = await openFixture()
+  try {
+    const calls = []
+    const result = await extractReferences(document, null, {
+      library,
+      readPageText: async (pageIndex, page) => {
+        calls.push(pageIndex)
+        return await page.getTextContent({ includeMarkedContent: false })
+      },
+    })
+    assert.ok(result)
+    assert.equal(result.pageIndex, 9)
+    assert.equal(result.entries.length, 40)
+    assert.equal(result.entries[0].label, '1')
+    assert.equal(result.entries[39].label, '40')
+    assert.equal(calls.length, 15)
+    assert.equal(new Set(calls).size, 15)
+    assert.ok(calls.every((pageIndex) => pageIndex >= 0 && pageIndex < 15))
+  } finally {
+    await document.destroy()
+  }
+})
+
+test('reference scanning pauses before the next page and resumes in place', async () => {
+  const item = (text, x, y, width, height = 10) => ({
+    str: text,
+    transform: [height, 0, 0, height, x, 800 - y],
+    width,
+    height,
+    fontName: 'body',
+  })
+  const pages = [
+    { items: [item('Introduction', 100, 60, 120)] },
+    {
+      items: [
+        item('References', 100, 60, 90),
+        item('[1] First paper.', 100, 80, 140),
+      ],
+    },
+    { items: [item('[2] Second paper.', 100, 60, 140)] },
+  ]
+  const reads = []
+  const pauses = []
+  let releasePause
+  const pause = new Promise((resolve) => {
+    releasePause = resolve
+  })
+  const pdf = {
+    numPages: 3,
+    async getPage(index) {
+      const pageIndex = index - 1
+      reads.push(pageIndex)
+      return {
+        getViewport: () => ({
+          width: 612,
+          height: 800,
+          scale: 1,
+          transform: [1, 0, 0, -1, 0, 800],
+        }),
+        async getTextContent() {
+          return { items: pages[pageIndex].items }
+        },
+      }
+    },
+  }
+  const extracting = extractReferences(pdf, null, {
+    library,
+    beforePage: async (pageIndex) => {
+      pauses.push(pageIndex)
+      if (pageIndex === 1) await pause
+    },
+  })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  // Only the last scanned page has been read; page 1 (index 1) is waiting.
+  assert.deepEqual(reads, [2])
+  assert.deepEqual(pauses, [2, 1])
+  releasePause()
+  const result = await extracting
+  assert.deepEqual(reads, [2, 1, 0])
+  assert.deepEqual(pauses, [2, 1, 0])
+  assert.ok(result)
+  assert.equal(result.pageIndex, 1)
+  assert.deepEqual(
+    result.entries.map((entry) => entry.label),
+    ['1', '2'],
+  )
+})
+
+test('cancelling before the next scheduled page stops the scan', async () => {
+  const controller = new AbortController()
+  let pagesRead = 0
+  const pdf = {
+    numPages: 3,
+    async getPage() {
+      pagesRead += 1
+      return {
+        getViewport: () => ({
+          width: 612,
+          height: 800,
+          scale: 1,
+          transform: [1, 0, 0, -1, 0, 800],
+        }),
+        async getTextContent() {
+          return { items: [] }
+        },
+      }
+    },
+  }
+  const result = await extractReferences(pdf, null, {
+    library,
+    signal: controller.signal,
+    beforePage: async (pageIndex) => {
+      if (pageIndex === 1) {
+        controller.abort()
+        assert.equal(controller.signal.aborted, true)
+      }
+    },
+  })
+  assert.equal(result, null)
+  assert.equal(pagesRead, 1)
+})

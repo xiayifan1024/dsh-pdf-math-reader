@@ -10,9 +10,12 @@ import test from 'node:test'
 import {
   drawPdfRaster,
   pdfPixelRatio,
+  renderEquationCrop,
+  renderEquationCropCanvas,
   renderPdfPage,
   supportsRasterSnapshot,
 } from '../src/pdf.js'
+import { readCanvasSource, setCanvasSource } from '../src/canvas-source.js'
 
 function fakeCanvas() {
   const context = {
@@ -156,4 +159,132 @@ test('snapshot support follows the platform capability', (t) => {
   assert.equal(supportsRasterSnapshot(), true)
   delete globalThis.createImageBitmap
   assert.equal(supportsRasterSnapshot(), false)
+})
+
+test('a completed page render stamps its source and clears the old marker first', async (t) => {
+  stubEnvironment(t)
+  const canvas = fakeCanvas()
+  setCanvasSource(canvas, {
+    documentId: 'doc',
+    sessionId: 1,
+    pageIndex: 0,
+    revision: 0,
+  })
+  const gate = deferred()
+  const page = {
+    getViewport: ({ scale }) => ({ width: 100 * scale, height: 200 * scale, scale }),
+    render() {
+      return { promise: gate.promise, cancel() {} }
+    },
+  }
+  const next = { documentId: 'doc', sessionId: 1, pageIndex: 1, revision: 2 }
+  const pending = renderPdfPage(page, canvas, 1, undefined, { source: next })
+  await tick()
+  // While the new pixels are being drawn the canvas must not claim to be
+  // either the old page or the finished new page.
+  assert.equal(readCanvasSource(canvas), undefined)
+  gate.resolve()
+  await pending
+  assert.deepEqual(readCanvasSource(canvas), next)
+})
+
+test('a failed page render leaves the canvas without a source marker', async (t) => {
+  stubEnvironment(t)
+  const canvas = fakeCanvas()
+  setCanvasSource(canvas, {
+    documentId: 'doc',
+    sessionId: 1,
+    pageIndex: 0,
+    revision: 0,
+  })
+  const page = {
+    getViewport: ({ scale }) => ({ width: 100 * scale, height: 200 * scale, scale }),
+    render() {
+      return { promise: Promise.reject(new Error('render failed')), cancel() {} }
+    },
+  }
+  await assert.rejects(
+    renderPdfPage(page, canvas, 1, undefined, {
+      source: { documentId: 'doc', sessionId: 1, pageIndex: 1, revision: 0 },
+    }),
+    /render failed/,
+  )
+  assert.equal(readCanvasSource(canvas), undefined)
+})
+
+test('raster painting clears the old marker before drawImage and stamps after success', async (t) => {
+  stubEnvironment(t)
+  let sourceDuringDraw = 'unset'
+  const canvas = {
+    width: 0,
+    height: 0,
+    style: {},
+    getContext: () => ({
+      setTransform() {},
+      fillRect() {},
+      drawImage() {
+        sourceDuringDraw = readCanvasSource(canvas)
+      },
+    }),
+  }
+  setCanvasSource(canvas, {
+    documentId: 'doc',
+    sessionId: 1,
+    pageIndex: 0,
+    revision: 0,
+  })
+  const next = { documentId: 'doc', sessionId: 1, pageIndex: 1, revision: 2 }
+  await drawPdfRaster(canvas, { width: 800, height: 1000 }, 400, 500, undefined, {
+    source: next,
+  })
+  assert.equal(sourceDuringDraw, undefined)
+  assert.deepEqual(readCanvasSource(canvas), next)
+})
+
+test('interactive crop rendering never encodes PNG; the export helper does', async (t) => {
+  const previousDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  t.after(() => {
+    if (previousDocument === undefined) delete globalThis.document
+    else Object.defineProperty(globalThis, 'document', previousDocument)
+  })
+  let encoded = 0
+  let canvas
+  globalThis.document = {
+    createElement() {
+      canvas = {
+        width: 0,
+        height: 0,
+        getContext: () => ({ fillStyle: '', fillRect() {} }),
+        toDataURL() {
+          encoded += 1
+          return 'data:image/png;base64,AAAA'
+        },
+      }
+      return canvas
+    },
+  }
+  let renders = 0
+  const page = {
+    getViewport: (options) => ({ ...options, width: 600, height: 300 }),
+    render() {
+      renders += 1
+      return { promise: Promise.resolve(), cancel() {} }
+    },
+  }
+  const interactive = await renderEquationCropCanvas(
+    page,
+    [0, 0, 600, 300],
+    { displayWidth: 600, devicePixelRatio: 2 },
+  )
+  assert.equal(interactive.canvas, canvas)
+  assert.equal(encoded, 0)
+  assert.equal(renders, 1)
+  const exported = await renderEquationCrop(page, [0, 0, 600, 300], {
+    displayWidth: 600,
+    devicePixelRatio: 2,
+  })
+  assert.equal(encoded, 1)
+  assert.ok(exported.dataUrl.startsWith('data:image/png'))
+  assert.equal(exported.width, interactive.width)
+  assert.equal(exported.pixelWidth, interactive.pixelWidth)
 })

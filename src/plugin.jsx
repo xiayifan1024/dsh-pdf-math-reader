@@ -9,6 +9,11 @@ import {
   translateSegments,
 } from './api'
 import { Icon } from './icons'
+import {
+  DEFAULT_TRANSLATION_KEY,
+  normalizeTranslationKey,
+  translationKeyFromEvent,
+} from './translation-key.js'
 import { CHAT_TOKEN_STEPS, normalizeChatTokens } from '../lib/chat-settings.js'
 import {
   buildAtoms,
@@ -24,6 +29,7 @@ import {
   parseGlossary,
   pdfPixelRatio,
   renderEquationCrop,
+  renderEquationCropCanvas,
   renderPdfPage,
   renderThumbnail,
   resolveOutline,
@@ -39,6 +45,7 @@ import {
   disposeCaches,
   invalidateModel,
   lookaheadIsUseful,
+  peekText,
   readFigures,
   readModel,
   readRaster,
@@ -49,9 +56,42 @@ import {
   shareTextTask,
   writeFigures,
   writeModel,
-  writeRaster,
   writeText,
 } from './cache'
+import { storeRasterSnapshot } from './raster-snapshot'
+import { createSharedTasks, isAbortError } from './shared-tasks'
+import { createPreviewCache } from './preview-cache'
+import { classifyRailCards, createRailReadiness } from './rail-readiness'
+import { loadOutlineState } from './outline-task'
+import { planFitView, planZoomStep } from './zoom-policy'
+import { createTextLayerTracker } from './text-layer-state'
+import {
+  copyPreviewCanvas,
+  drawPreparedImage,
+  drawRegionFromSource,
+  previewMetrics,
+  releasePreviewCanvas,
+  regionCropBox,
+} from './preview'
+import {
+  beginPerfRequest,
+  cancelPerfRequest,
+  failPerfRequest,
+  finishPerfRequest,
+  markPerfStage,
+  perfEnabled,
+  perfLog,
+  perfSessionId,
+  perfSummary,
+  recordPerfCount,
+  recordPerfCountFor,
+  recordPerfGauge,
+  recordPerfGaugeFor,
+  resetPerf,
+  startPerfObserver,
+  startPerfSession,
+  supersedePerfRequest,
+} from './perf'
 import { extractReferences } from './references'
 import { scanSearchPages, searchScrollLeft } from './search'
 import {
@@ -77,6 +117,34 @@ const SETTINGS_KEY = 'pdf-math-reader.settings.v1'
 const NOTES_KEY = 'pdf-math-reader.notes.v1'
 const EQUATIONS_KEY = 'pdf-math-reader.equations.v1'
 const PANEL_ID = 'pdf-math-reader'
+
+// Development build only: the normal production bundle compiles this branch
+// away, including its references to the debug readers. A real perf request is
+// recorded by `selfTest()` so an artifact smoke test can prove the read/reset
+// path is actually wired to the plugin's perf module state.
+if (__PMR_DEV__ === true && typeof window !== 'undefined') {
+  window.__PDF_MATH_READER_PERF__ = {
+    summary: () => perfSummary(),
+    events: () => perfLog(),
+    reset: () => {
+      resetPerf()
+      startPerfObserver()
+    },
+    enabled: () => perfEnabled(),
+    selfTest: () => {
+      const session = startPerfSession()
+      const request = beginPerfRequest('self-test', { page: 0 })
+      markPerfStage(request, 'visible', {
+        page: 0,
+        pixelWidth: 1,
+        pixelHeight: 1,
+        reason: 'self-test',
+      })
+      finishPerfRequest(request, 'completed', { page: 0 })
+      return { session, summary: perfSummary(), events: perfLog() }
+    },
+  }
+}
 const EMPTY_OVERRIDES = { added: [], removed: [], figures: [], manualFigures: [] }
 const EMPTY_SEARCH = {
   status: 'idle',
@@ -157,16 +225,109 @@ function scheduleIdle(callback, timeoutMs = 1500) {
   return () => window.clearTimeout(id)
 }
 
+function abortDomError() {
+  return new DOMException('Aborted', 'AbortError')
+}
+
+/**
+ * Wait for an idle slot while the foreground is not rendering a page turn.
+ * Pending callbacks are cancelled through `signal` so closing a document does
+ * not leave a timer behind.
+ */
+function waitForIdleSlot(signal, isBusy) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted === true) {
+      reject(abortDomError())
+      return
+    }
+    let settled = false
+    let cancelIdle = null
+    let timer = null
+    const cleanup = () => {
+      if (cancelIdle !== null) {
+        cancelIdle()
+        cancelIdle = null
+      }
+      if (timer !== null) {
+        window.clearTimeout(timer)
+        timer = null
+      }
+      signal?.removeEventListener?.('abort', onAbort)
+    }
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(abortDomError())
+    }
+    const schedule = () => {
+      if (settled) return
+      if (signal?.aborted === true) {
+        onAbort()
+        return
+      }
+      if (isBusy()) {
+        timer = window.setTimeout(schedule, 120)
+        return
+      }
+      cancelIdle = scheduleIdle(() => {
+        cancelIdle = null
+        if (settled) return
+        if (signal?.aborted === true) {
+          onAbort()
+          return
+        }
+        if (isBusy()) {
+          schedule()
+          return
+        }
+        settled = true
+        cleanup()
+        resolve()
+      }, 1500)
+    }
+    signal?.addEventListener?.('abort', onAbort, { once: true })
+    schedule()
+  })
+}
+
+/** Run after the browser has had one paint opportunity for the new pixels. */
+function afterNextPaint(callback) {
+  if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+    let cancelled = false
+    let frame = 0
+    const second = () => {
+      if (cancelled) return
+      frame = window.requestAnimationFrame(() => {
+        if (!cancelled) callback()
+      })
+    }
+    const first = window.requestAnimationFrame(second)
+    return () => {
+      cancelled = true
+      window.cancelAnimationFrame(first)
+      window.cancelAnimationFrame(frame)
+    }
+  }
+  const timer = window.setTimeout(callback, 16)
+  return () => window.clearTimeout(timer)
+}
+
 /** Raw text items for one page, shared by the viewer, chat and export. */
-async function pageTextContent(meta, pageIndex, page) {
-  const cached = readText(meta, pageIndex)
+async function pageTextContent(meta, pageIndex, page, options = {}) {
+  const perfEpoch = perfSessionId()
+  const useCache = options.cache !== false
+  const cached = useCache ? readText(meta, pageIndex) : peekText(meta, pageIndex)
   if (cached !== undefined) return cached
   // A page prefetch and a foreground visit share one request, so turning onto a
   // page being prefetched does not extract its text twice on the same worker.
   const textContent = await shareTextTask(meta, pageIndex, () =>
-    page.getTextContent({ includeMarkedContent: false }),
+    {
+      recordPerfCountFor(perfEpoch, 'text:read', 1)
+      return page.getTextContent({ includeMarkedContent: false })
+    },
   )
-  return writeText(meta, pageIndex, textContent)
+  return useCache ? writeText(meta, pageIndex, textContent) : textContent
 }
 
 /** Figure regions survive model invalidation: corrections never move artwork. */
@@ -239,6 +400,10 @@ function loadSettings() {
     translationWidth: 390,
     viewMode: 'bilingual',
     readingFontSize: 16,
+    wheelPageTurn: true,
+    keyboardPageTurn: true,
+    edgePageTurn: true,
+    translationKey: DEFAULT_TRANSLATION_KEY,
     translationSelection: null,
     chatSelection: null,
     chatMaxTokens: 8192,
@@ -264,6 +429,10 @@ function loadSettings() {
         ? parsed.viewMode
         : fallback.viewMode,
       readingFontSize: width(parsed?.readingFontSize, 13, 22, fallback.readingFontSize),
+      wheelPageTurn: parsed?.wheelPageTurn !== false,
+      keyboardPageTurn: parsed?.keyboardPageTurn !== false,
+      edgePageTurn: parsed?.edgePageTurn !== false,
+      translationKey: normalizeTranslationKey(parsed?.translationKey) ?? DEFAULT_TRANSLATION_KEY,
       translationSelection: normalizeModelSelection(parsed?.translationSelection),
       chatSelection: normalizeModelSelection(parsed?.chatSelection),
       chatMaxTokens: normalizeChatTokens(parsed?.chatMaxTokens),
@@ -556,6 +725,17 @@ function EmptyState({ tt, onPick, error, opening }) {
 }
 
 function SettingsPanel({ tt, settings, onChange, onClose, onClearCache, onClearPositions, health }) {
+  const [invalidKey, setInvalidKey] = useState(false)
+  const recordKey = (event) => {
+    if (event.key === 'Tab' || event.key === 'Escape') return
+    event.stopPropagation()
+    if (event.ctrlKey || event.metaKey || event.altKey) return
+    event.preventDefault()
+    if (event.repeat || event.isComposing) return
+    const translationKey = translationKeyFromEvent(event)
+    setInvalidKey(translationKey === null)
+    if (translationKey !== null) onChange({ translationKey })
+  }
   const [draft, setDraft] = useState(settings.glossaryText)
   useEffect(() => setDraft(settings.glossaryText), [settings.glossaryText])
   const commitGlossary = () => onChange({ glossaryText: draft })
@@ -566,6 +746,44 @@ function SettingsPanel({ tt, settings, onChange, onClose, onClearCache, onClearP
   return (
     <div className="pmr-settings" role="dialog" aria-label={tt('settings.title')}>
       <h2>{tt('settings.title')}</h2>
+      <div className="pmr-field" role="group" aria-labelledby="pmr-page-turn">
+        <span className="pmr-label" id="pmr-page-turn">{tt('settings.pageTurn')}</span>
+        {['wheelPageTurn', 'keyboardPageTurn', 'edgePageTurn'].map((key) => (
+          <label className="pmr-turn-option" key={key}>
+            <input
+              type="checkbox"
+              checked={settings[key]}
+              onChange={(event) => onChange({ [key]: event.target.checked })}
+            />
+            {tt('settings.' + key)}
+          </label>
+        ))}
+      </div>
+      <div className="pmr-field">
+        <label className="pmr-label" htmlFor="pmr-translation-key">
+          {tt('settings.translationKey')}
+        </label>
+        <input
+          className="pmr-input"
+          id="pmr-translation-key"
+          style={{ width: 90, marginRight: 8 }}
+          value={settings.translationKey}
+          readOnly
+          aria-describedby="pmr-key-hint"
+          onKeyDown={recordKey}
+          onBlur={() => setInvalidKey(false)}
+        />
+        <button
+          type="button"
+          className="pmr-btn pmr-btn-ghost"
+          onClick={() => onChange({ translationKey: DEFAULT_TRANSLATION_KEY })}
+        >
+          {tt('settings.resetKey')}
+        </button>
+        <div className="pmr-help" id="pmr-key-hint" aria-live="polite">
+          {tt(invalidKey ? 'settings.invalidKey' : 'settings.keyHint')}
+        </div>
+      </div>
       <div className="pmr-field">
         <label className="pmr-label" htmlFor="pmr-target">
           {tt('settings.target')}
@@ -1451,45 +1669,345 @@ function SegmentCard({
   )
 }
 
+/** Actual viewport visibility plus the preload margin around it. */
+function useViewportPresence(ref, enabled = true) {
+  const [presence, setPresence] = useState(() => ({
+    near: typeof IntersectionObserver !== 'function',
+    visible: typeof IntersectionObserver !== 'function',
+  }))
+  useEffect(() => {
+    const element = ref.current
+    if (enabled !== true || element === null || element === undefined) {
+      setPresence((previous) =>
+        previous.near === false && previous.visible === false
+          ? previous
+          : { near: false, visible: false },
+      )
+      return undefined
+    }
+    if (typeof IntersectionObserver !== 'function') {
+      setPresence((previous) =>
+        previous.near === true && previous.visible === true
+          ? previous
+          : { near: true, visible: true },
+      )
+      return undefined
+    }
+    let near = false
+    let visible = false
+    const publish = () => {
+      setPresence((previous) =>
+        previous.near === near && previous.visible === visible
+          ? previous
+          : { near, visible },
+      )
+    }
+    const actualObserver = new IntersectionObserver((entries) => {
+      visible = entries.some((entry) => entry.isIntersecting)
+      publish()
+    })
+    const nearObserver = new IntersectionObserver(
+      (entries) => {
+        near = entries.some((entry) => entry.isIntersecting)
+        publish()
+      },
+      { rootMargin: '240px 0px' },
+    )
+    actualObserver.observe(element)
+    nearObserver.observe(element)
+    return () => {
+      actualObserver.disconnect()
+      nearObserver.disconnect()
+    }
+  }, [enabled, ref])
+  return presence
+}
+
 /**
- * Render a cropped page region (equation or figure) once and cache the data
- * URL for the lifetime of the document. The crop is independent of the visible
- * canvas, so it stays sharp at any zoom.
+ * Preview one equation or figure in the right rail (M1.2/M1.3).
+ *
+ * A matching main-canvas frame is copied directly with `drawImage` (no PDF.js
+ * render, no PNG encoding). When that source has fewer pixels than the card
+ * needs, it is shown immediately and a queued independent render upgrades it.
+ * Stale sources are rejected by document session, page and model revision.
  */
-function useCropImage({ pdf, pageIndex, cache, cacheKey, cropBbox, displayWidth, cacheVersion }) {
+function useRegionPreview({
+  pdf,
+  pageIndex,
+  documentId,
+  sessionId,
+  revision,
+  pageWidth,
+  pageHeight,
+  previewCache,
+  previewTasks,
+  cacheKey,
+  cropBbox,
+  displayWidth,
+  canvasRef,
+  sourceCanvasRef,
+  sourceToken,
+  visible,
+  onReady,
+  onUpgrade,
+  onError,
+}) {
   const [image, setImage] = useState({ status: 'loading' })
+  const lastKeyRef = useRef(null)
   const dpr = Math.min(window.devicePixelRatio || 1, 2.5)
+  const metrics = useMemo(
+    () =>
+      previewMetrics(cropBbox, displayWidth, {
+        devicePixelRatio: dpr,
+        maxPixels: 3200000,
+        maxScale: 5,
+      }),
+    [cropBbox, displayWidth, dpr],
+  )
+  const readyRef = useRef(onReady)
+  readyRef.current = onReady
+  const upgradeRef = useRef(onUpgrade)
+  upgradeRef.current = onUpgrade
+  const errorRef = useRef(onError)
+  errorRef.current = onError
+  const expected = useMemo(
+    () => ({ documentId, sessionId, pageIndex, revision, pageWidth, pageHeight }),
+    [documentId, sessionId, pageIndex, revision, pageWidth, pageHeight],
+  )
 
   useEffect(() => {
-    let cancelled = false
-    let promise = cache.current.get(cacheKey)
-    if (promise === undefined) {
-      promise = (async () => {
-        const page = await pdf.getPage(pageIndex + 1)
-        return await renderEquationCrop(page, cropBbox, {
-          displayWidth,
-          devicePixelRatio: dpr,
-          maxPixels: 3200000,
-          maxScale: 5,
+    if (visible !== true || previewCache === null || previewTasks === null) return undefined
+    if (lastKeyRef.current !== cacheKey) {
+      lastKeyRef.current = cacheKey
+      setImage({ status: 'loading' })
+    }
+    const controller = new AbortController()
+    const perfEpoch = perfSessionId()
+    let disposed = false
+    let timer = null
+    const target = canvasRef.current
+
+    const cached = previewCache.get(cacheKey)
+    if (
+      cached !== undefined &&
+      cached.sessionId === sessionId &&
+      cached.pageIndex === pageIndex &&
+      cached.revision === revision &&
+      cached.canvas !== undefined
+    ) {
+      if (drawPreparedImage(target, cached.canvas, cached.pixelWidth, cached.pixelHeight)) {
+        setImage({
+          status: 'ready',
+          canvas: cached.canvas,
+          width: cached.width,
+          height: cached.height,
+          pixelWidth: cached.pixelWidth,
+          pixelHeight: cached.pixelHeight,
+          sourceKind: 'cache',
         })
-      })()
-      cache.current.set(cacheKey, promise)
-      promise.catch(() => cache.current.delete(cacheKey))
-    }
-    setImage({ status: 'loading' })
-    promise
-      .then((result) => {
-        if (!cancelled) setImage({ status: 'ready', ...result })
-      })
-      .catch((error) => {
-        if (!cancelled && !isAbort(error)) {
-          setImage({ status: 'error', message: error?.message ?? String(error) })
+        recordPerfCountFor(perfEpoch, 'preview:cache', 1)
+        readyRef.current?.('cache')
+        return () => {
+          disposed = true
+          controller.abort()
         }
-      })
-    return () => {
-      cancelled = true
+      }
     }
-  }, [cache, cacheKey, cropBbox, displayWidth, dpr, pageIndex, pdf, cacheVersion])
+
+    const drawn = drawRegionFromSource({
+      canvas: target,
+      sourceCanvas: sourceCanvasRef.current,
+      expected,
+      bbox: cropBbox,
+      pageWidth,
+      pageHeight,
+      metrics,
+    })
+    if (drawn.ok) {
+      setImage({
+        status: 'ready',
+        width: drawn.width,
+        height: drawn.height,
+        pixelWidth: drawn.pixelWidth,
+        pixelHeight: drawn.pixelHeight,
+        sourceKind: 'reuse',
+      })
+      recordPerfCountFor(perfEpoch, 'preview:reuse', 1)
+      readyRef.current?.('reuse')
+      if (drawn.sufficient) {
+        return () => {
+          disposed = true
+          controller.abort()
+        }
+      }
+      previewTasks
+        .subscribe(
+          cacheKey,
+          async ({ signal }) => {
+            const page = await pdf.getPage(pageIndex + 1)
+            const result = await renderEquationCropCanvas(
+              page,
+              cropBbox,
+              {
+                displayWidth,
+                devicePixelRatio: dpr,
+                maxPixels: 3200000,
+                maxScale: 5,
+                purpose: 'preview-hd',
+              },
+              signal,
+            )
+            recordPerfCountFor(perfEpoch, 'preview:hd', 1)
+            return result
+          },
+          controller.signal,
+          1,
+        )
+        .then((result) => {
+          if (disposed || controller.signal.aborted) return
+          previewCache.set(cacheKey, {
+            canvas: result.canvas,
+            bytes: result.pixelWidth * result.pixelHeight * 4,
+            sessionId,
+            documentId,
+            pageIndex,
+            revision,
+            pixelWidth: result.pixelWidth,
+            pixelHeight: result.pixelHeight,
+            width: result.width,
+            height: result.height,
+          })
+          recordPerfGaugeFor(perfEpoch, 'previewCacheBytes', previewCache.stats().bytes)
+          if (
+            drawPreparedImage(
+              canvasRef.current,
+              result.canvas,
+              result.pixelWidth,
+              result.pixelHeight,
+            )
+          ) {
+            setImage({
+              status: 'ready',
+              width: result.width,
+              height: result.height,
+              pixelWidth: result.pixelWidth,
+              pixelHeight: result.pixelHeight,
+              sourceKind: 'hd',
+            })
+            upgradeRef.current?.('hd')
+          }
+        })
+        .catch((error) => {
+          // The reused preview is already readable; a failed HD upgrade keeps it.
+          if (disposed || controller.signal.aborted || isAbort(error) || isAbortError(error)) {
+            return
+          }
+          setImage((previous) => (previous.status === 'ready' ? previous : { status: 'error' }))
+        })
+      return () => {
+        disposed = true
+        controller.abort()
+      }
+    }
+
+    // No matching main-canvas pixels yet (or they are inaccessible). Wait for
+    // the next render signal, then fall back to the independent crop so a card
+    // can never wait forever.
+    recordPerfCountFor(perfEpoch, 'preview:wait', 1)
+    const runFallback = () => {
+      if (disposed || controller.signal.aborted) return
+      previewTasks
+        .subscribe(
+          cacheKey,
+          async ({ signal }) => {
+            const page = await pdf.getPage(pageIndex + 1)
+            const result = await renderEquationCropCanvas(
+              page,
+              cropBbox,
+              {
+                displayWidth,
+                devicePixelRatio: dpr,
+                maxPixels: 3200000,
+                maxScale: 5,
+                purpose: 'preview-hd',
+              },
+              signal,
+            )
+            recordPerfCountFor(perfEpoch, 'preview:fallback', 1)
+            return result
+          },
+          controller.signal,
+          1,
+        )
+        .then((result) => {
+          if (disposed || controller.signal.aborted) return
+          previewCache.set(cacheKey, {
+            canvas: result.canvas,
+            bytes: result.pixelWidth * result.pixelHeight * 4,
+            sessionId,
+            documentId,
+            pageIndex,
+            revision,
+            pixelWidth: result.pixelWidth,
+            pixelHeight: result.pixelHeight,
+            width: result.width,
+            height: result.height,
+          })
+          recordPerfGaugeFor(perfEpoch, 'previewCacheBytes', previewCache.stats().bytes)
+          if (
+            drawPreparedImage(
+              canvasRef.current,
+              result.canvas,
+              result.pixelWidth,
+              result.pixelHeight,
+            )
+          ) {
+            setImage({
+              status: 'ready',
+              width: result.width,
+              height: result.height,
+              pixelWidth: result.pixelWidth,
+              pixelHeight: result.pixelHeight,
+              sourceKind: 'fallback',
+            })
+            readyRef.current?.('fallback')
+          }
+        })
+        .catch((error) => {
+          if (disposed || controller.signal.aborted || isAbort(error) || isAbortError(error)) {
+            return
+          }
+          setImage({ status: 'error' })
+          errorRef.current?.()
+        })
+    }
+    timer = window.setTimeout(runFallback, 600)
+    return () => {
+      disposed = true
+      if (timer !== null) window.clearTimeout(timer)
+      controller.abort()
+    }
+  }, [
+    cacheKey,
+    canvasRef,
+    cropBbox,
+    displayWidth,
+    documentId,
+    dpr,
+    expected,
+    metrics,
+    pageHeight,
+    pageIndex,
+    pageWidth,
+    pdf,
+    previewCache,
+    previewTasks,
+    revision,
+    sessionId,
+    sourceCanvasRef,
+    sourceToken,
+    visible,
+  ])
 
   return image
 }
@@ -1536,12 +2054,13 @@ function RegionViewer({
   bbox,
   label,
   caption,
-  preview,
+  previewImage,
   saveName,
   onNotify,
   onClose,
 }) {
   const stageRef = useRef(null)
+  const viewerCanvasRef = useRef(null)
   const closeRef = useRef(null)
   const dragRef = useRef(null)
   const lastRenderKeyRef = useRef('')
@@ -1553,8 +2072,8 @@ function RegionViewer({
   const [pan, setPan] = useState({ x: 0, y: 0 })
   const [panning, setPanning] = useState(false)
   const [image, setImage] = useState(
-    typeof preview === 'string' && preview !== ''
-      ? { status: 'preview', dataUrl: preview }
+    previewImage?.canvas !== undefined
+      ? { status: 'preview', ...previewImage }
       : { status: 'loading' },
   )
   const stage = useElementSize(stageRef)
@@ -1583,27 +2102,44 @@ function RegionViewer({
   const renderKey = `${pageIndex}:${bbox.join(',')}:${rotation}:${renderWidth}`
 
   useEffect(() => {
+    const canvas = viewerCanvasRef.current
+    if (canvas === null || image.canvas === undefined) return
+    drawPreparedImage(
+      canvas,
+      image.canvas,
+      image.pixelWidth ?? image.canvas.width,
+      image.pixelHeight ?? image.canvas.height,
+    )
+  }, [image])
+
+  useEffect(() => {
     if (stage.width === 0 || fitWidth <= 0) return undefined
     if (lastRenderKeyRef.current === renderKey) return undefined
     lastRenderKeyRef.current = renderKey
     let cancelled = false
+    const controller = new AbortController()
     const timer = window.setTimeout(() => {
       pdf
         .getPage(pageIndex + 1)
         .then((page) =>
-          renderEquationCrop(page, bbox, {
-            rotation,
-            displayWidth: renderWidth,
-            devicePixelRatio: Math.min(window.devicePixelRatio || 1, 2),
-            maxPixels: 16000000,
-            maxScale: 10,
-          }),
+          renderEquationCropCanvas(
+            page,
+            bbox,
+            {
+              rotation,
+              displayWidth: renderWidth,
+              devicePixelRatio: Math.min(window.devicePixelRatio || 1, 2),
+              maxPixels: 16000000,
+              maxScale: 10,
+            },
+            controller.signal,
+          ),
         )
         .then((result) => {
           if (!cancelled) setImage({ status: 'ready', ...result })
         })
-        .catch(() => {
-          if (!cancelled) {
+        .catch((error) => {
+          if (!cancelled && !isAbort(error) && !isAbortError(error)) {
             setImage((previous) =>
               previous.status === 'ready' || previous.status === 'preview'
                 ? previous
@@ -1614,6 +2150,7 @@ function RegionViewer({
     }, 80)
     return () => {
       cancelled = true
+      controller.abort()
       window.clearTimeout(timer)
       if (lastRenderKeyRef.current === renderKey) lastRenderKeyRef.current = ''
     }
@@ -1852,11 +2389,13 @@ function RegionViewer({
           onDoubleClick={() => setZoom((value) => (value > 1.05 ? 1 : 2))}
         >
           {(image.status === 'ready' || image.status === 'preview') && (
-            <img
+            <canvas
+              ref={viewerCanvasRef}
               className="pmr-viewer-image"
-              src={image.dataUrl}
-              alt={caption ?? label}
-              draggable={false}
+              role="img"
+              aria-label={caption ?? label}
+              width={image.pixelWidth ?? undefined}
+              height={image.pixelHeight ?? undefined}
               style={{
                 width: displayWidth,
                 height: displayHeight,
@@ -2031,9 +2570,15 @@ function EquationBlock({
   equation,
   pdf,
   documentName,
-  fingerprint,
+  documentId,
+  sessionId,
   pageIndex,
-  cache,
+  pageWidth,
+  pageHeight,
+  previewCache,
+  previewTasks,
+  sourceCanvasRef,
+  sourceToken,
   cacheVersion,
   active,
   onLocate,
@@ -2041,30 +2586,74 @@ function EquationBlock({
   onAdjust,
   onCopy,
   onNotify,
+  onPreviewReady,
+  onPreviewUpgrade,
+  onPreviewError,
+  onPresence,
   saveOrdinal = 0,
 }) {
   const [zoomOpen, setZoomOpen] = useState(false)
+  const [zoomPreview, setZoomPreview] = useState(null)
+  const previewCanvasRef = useRef(null)
+  const shellRef = useRef(null)
+  const presence = useViewportPresence(shellRef)
+  const visible = presence.near
+  useEffect(() => {
+    onPresence?.(equation.id, presence)
+  }, [equation.id, onPresence, presence.near, presence.visible])
   const cropBbox = equation.imageBbox ?? equation.bbox
   const bboxWidth = Math.max(1, cropBbox[2] - cropBbox[0])
   const displayWidth = Math.min(760, Math.max(140, bboxWidth * 1.7))
   const dpr = Math.min(window.devicePixelRatio || 1, 2.5)
   const cacheKey = [
-    fingerprint,
+    sessionId,
     pageIndex,
     equation.id,
     cropBbox.map((value) => Math.round(value * 10) / 10).join(','),
     Math.round(displayWidth),
     dpr,
+    cacheVersion,
   ].join(':')
-  const image = useCropImage({
+  const image = useRegionPreview({
     pdf,
     pageIndex,
-    cache,
+    documentId,
+    sessionId,
+    revision: cacheVersion,
+    pageWidth,
+    pageHeight,
+    previewCache,
+    previewTasks,
     cacheKey,
     cropBbox,
     displayWidth,
-    cacheVersion,
+    canvasRef: previewCanvasRef,
+    sourceCanvasRef,
+    sourceToken,
+    visible,
+    onReady: (kind) => onPreviewReady(equation.id, kind),
+    onUpgrade: (kind) => onPreviewUpgrade(equation.id, kind),
+    onError: () => onPreviewError(equation.id),
   })
+  const openZoom = () => {
+    const source = previewCanvasRef.current
+    let copy = null
+    if (source !== null && image.status === 'ready' && source.width > 0) {
+      const canvas = copyPreviewCanvas(source, source.width, source.height)
+      if (canvas !== null) {
+        copy = { canvas, pixelWidth: canvas.width, pixelHeight: canvas.height }
+      }
+    }
+    setZoomPreview(copy)
+    setZoomOpen(true)
+  }
+  const closeZoom = () => {
+    setZoomOpen(false)
+    setZoomPreview((previous) => {
+      releasePreviewCanvas(previous?.canvas)
+      return null
+    })
+  }
 
   const label =
     equation.equationNumber === null || equation.equationNumber === undefined
@@ -2080,6 +2669,8 @@ function EquationBlock({
 
   return (
     <section
+      ref={shellRef}
+      data-pmr-preview-id={equation.id}
       className={`pmr-eq-card ${active ? 'is-active' : ''}`}
       aria-label={label}
     >
@@ -2117,7 +2708,7 @@ function EquationBlock({
           </button>
           <button
             type="button"
-            onClick={() => setZoomOpen(true)}
+            onClick={openZoom}
             title={tt('equation.zoom')}
             aria-label={tt('equation.zoom')}
             disabled={image.status !== 'ready'}
@@ -2148,23 +2739,25 @@ function EquationBlock({
           }
         }}
       >
-        {image.status === 'ready' ? (
-          <img
-            className="pmr-eq-image"
-            src={image.dataUrl}
-            width={image.width}
-            height={image.height}
-            alt={equation.text}
-            draggable={false}
-          />
-        ) : image.status === 'error' ? (
+        <canvas
+          ref={previewCanvasRef}
+          className="pmr-eq-image"
+          role="img"
+          aria-label={equation.text}
+          style={{
+            display: image.status === 'ready' ? 'block' : 'none',
+            width: image.status === 'ready' ? image.width : undefined,
+            height: image.status === 'ready' ? image.height : undefined,
+          }}
+        />
+        {image.status === 'error' ? (
           <div className="pmr-eq-fallback">{equation.text}</div>
-        ) : (
+        ) : image.status === 'loading' ? (
           <div className="pmr-eq-loading">
             <span className="pmr-spinner" />
             {tt('equation.rendering')}
           </div>
-        )}
+        ) : null}
       </div>
 
       <footer className="pmr-eq-foot">
@@ -2179,10 +2772,10 @@ function EquationBlock({
           bbox={equation.bbox}
           label={label}
           caption={equation.text}
-          preview={image.status === 'ready' ? image.dataUrl : ''}
+          previewImage={zoomPreview}
           saveName={saveName}
           onNotify={onNotify}
-          onClose={() => setZoomOpen(false)}
+          onClose={closeZoom}
         />
       )}
     </section>
@@ -2201,9 +2794,15 @@ function FigureBlock({
   figure,
   pdf,
   documentName,
-  fingerprint,
+  documentId,
+  sessionId,
   pageIndex,
-  cache,
+  pageWidth,
+  pageHeight,
+  previewCache,
+  previewTasks,
+  sourceCanvasRef,
+  sourceToken,
   cacheVersion,
   active,
   onLocate,
@@ -2212,31 +2811,75 @@ function FigureBlock({
   onRestore,
   onCopy,
   onNotify,
+  onPreviewReady,
+  onPreviewUpgrade,
+  onPreviewError,
+  onPresence,
   saveOrdinal = 0,
 }) {
   const [zoomOpen, setZoomOpen] = useState(false)
+  const [zoomPreview, setZoomPreview] = useState(null)
+  const previewCanvasRef = useRef(null)
+  const shellRef = useRef(null)
+  const presence = useViewportPresence(shellRef)
+  const visible = presence.near
+  useEffect(() => {
+    onPresence?.(figure.id, presence)
+  }, [figure.id, onPresence, presence.near, presence.visible])
   const isTable = figure.kind === 'table'
   const cropBbox = figure.bbox
   const bboxWidth = Math.max(1, cropBbox[2] - cropBbox[0])
   const displayWidth = Math.min(isTable ? 960 : 760, Math.max(160, bboxWidth * 1.7))
   const dpr = Math.min(window.devicePixelRatio || 1, 2.5)
   const cacheKey = [
-    fingerprint,
+    sessionId,
     pageIndex,
     figure.id,
     cropBbox.map((value) => Math.round(value * 10) / 10).join(','),
     Math.round(displayWidth),
     dpr,
+    cacheVersion,
   ].join(':')
-  const image = useCropImage({
+  const image = useRegionPreview({
     pdf,
     pageIndex,
-    cache,
+    documentId,
+    sessionId,
+    revision: cacheVersion,
+    pageWidth,
+    pageHeight,
+    previewCache,
+    previewTasks,
     cacheKey,
     cropBbox,
     displayWidth,
-    cacheVersion,
+    canvasRef: previewCanvasRef,
+    sourceCanvasRef,
+    sourceToken,
+    visible,
+    onReady: (kind) => onPreviewReady(figure.id, kind),
+    onUpgrade: (kind) => onPreviewUpgrade(figure.id, kind),
+    onError: () => onPreviewError(figure.id),
   })
+  const openZoom = () => {
+    const source = previewCanvasRef.current
+    let copy = null
+    if (source !== null && image.status === 'ready' && source.width > 0) {
+      const canvas = copyPreviewCanvas(source, source.width, source.height)
+      if (canvas !== null) {
+        copy = { canvas, pixelWidth: canvas.width, pixelHeight: canvas.height }
+      }
+    }
+    setZoomPreview(copy)
+    setZoomOpen(true)
+  }
+  const closeZoom = () => {
+    setZoomOpen(false)
+    setZoomPreview((previous) => {
+      releasePreviewCanvas(previous?.canvas)
+      return null
+    })
+  }
 
   const label = isTable
     ? figure.tableNumber === null || figure.tableNumber === undefined
@@ -2256,7 +2899,12 @@ function FigureBlock({
   })
 
   return (
-    <section className={`pmr-eq-card pmr-fig-card ${active ? 'is-active' : ''}`} aria-label={label}>
+    <section
+      ref={shellRef}
+      data-pmr-preview-id={figure.id}
+      className={`pmr-eq-card pmr-fig-card ${active ? 'is-active' : ''}`}
+      aria-label={label}
+    >
       <header className="pmr-eq-head">
         <span className="pmr-eq-label">{label}</span>
         <span className="pmr-eq-badge">{isTable ? tt('figure.table') : tt('figure.auto')}</span>
@@ -2292,7 +2940,7 @@ function FigureBlock({
           </button>
           <button
             type="button"
-            onClick={() => setZoomOpen(true)}
+            onClick={openZoom}
             title={tt('figure.zoom')}
             aria-label={tt('figure.zoom')}
           >
@@ -2324,23 +2972,25 @@ function FigureBlock({
           }
         }}
       >
-        {image.status === 'ready' ? (
-          <img
-            className="pmr-eq-image"
-            src={image.dataUrl}
-            width={image.width}
-            height={image.height}
-            alt={figure.caption ?? label}
-            draggable={false}
-          />
-        ) : image.status === 'error' ? (
+        <canvas
+          ref={previewCanvasRef}
+          className="pmr-eq-image"
+          role="img"
+          aria-label={figure.caption ?? label}
+          style={{
+            display: image.status === 'ready' ? 'block' : 'none',
+            width: image.status === 'ready' ? image.width : undefined,
+            height: image.status === 'ready' ? image.height : undefined,
+          }}
+        />
+        {image.status === 'error' ? (
           <div className="pmr-eq-fallback">{tt('figure.renderFailed')}</div>
-        ) : (
+        ) : image.status === 'loading' ? (
           <div className="pmr-eq-loading">
             <span className="pmr-spinner" />
             {tt('figure.rendering')}
           </div>
-        )}
+        ) : null}
       </div>
 
       {labels.length > 0 && (
@@ -2380,10 +3030,10 @@ function FigureBlock({
           bbox={cropBbox}
           label={label}
           caption={figure.caption ?? ''}
-          preview={image.status === 'ready' ? image.dataUrl : ''}
+          previewImage={zoomPreview}
           saveName={saveName}
           onNotify={onNotify}
-          onClose={() => setZoomOpen(false)}
+          onClose={closeZoom}
         />
       )}
     </section>
@@ -2497,10 +3147,16 @@ export function PdfReaderPage({ t }) {
   const [renderState, setRenderState] = useState('idle')
   const [renderError, setRenderError] = useState('')
   const [renderNonce, setRenderNonce] = useState(0)
+  const [textLayerTick, setTextLayerTick] = useState(0)
   const [viewerWidth, setViewerWidth] = useState(860)
   const [zoomMode, setZoomMode] = useState('fit')
   const [zoom, setZoom] = useState(1.2)
   const [railTab, setRailTab] = useState('outline')
+  const [outlineState, setOutlineState] = useState({
+    status: 'idle',
+    sessionId: 0,
+    entries: [],
+  })
   const [references, setReferences] = useState({
     status: 'idle',
     heading: '',
@@ -2585,12 +3241,38 @@ export function PdfReaderPage({ t }) {
   const dragDepthRef = useRef(0)
   const wheelLockRef = useRef(0)
   const openTaskRef = useRef(0)
+  const documentSessionSeqRef = useRef(0)
   const pendingFocusRef = useRef(null)
   const pendingScrollRef = useRef(null)
   const focusRequestIdRef = useRef(0)
   const equationOverridesRef = useRef(equationOverrides)
   equationOverridesRef.current = equationOverrides
-  const equationImageCacheRef = useRef(new Map())
+  const outlineAbortRef = useRef(null)
+  const outlineRunRef = useRef(null)
+  const foregroundBusyRef = useRef(false)
+  const perfRequestRef = useRef(null)
+  const perfBindingRef = useRef(null)
+  const renderVersionRef = useRef(0)
+  const modelRevisionRef = useRef(modelRevision)
+  modelRevisionRef.current = modelRevision
+  const rightScrollRef = useRef(null)
+  const railReadinessRef = useRef(null)
+  if (railReadinessRef.current === null) {
+    railReadinessRef.current = createRailReadiness()
+  }
+  const railExcludedRef = useRef('')
+  const previewCacheRef = useRef(null)
+  if (previewCacheRef.current === null) {
+    previewCacheRef.current = createPreviewCache()
+  }
+  const previewTasksRef = useRef(null)
+  if (previewTasksRef.current === null) {
+    previewTasksRef.current = createSharedTasks({ concurrency: 1 })
+  }
+  const textLayerTrackerRef = useRef(null)
+  if (textLayerTrackerRef.current === null) {
+    textLayerTrackerRef.current = createTextLayerTracker()
+  }
   const equationDragRef = useRef(null)
   const figureDragRef = useRef(null)
   const searchInputRef = useRef(null)
@@ -2612,6 +3294,13 @@ export function PdfReaderPage({ t }) {
     [pageModel],
   )
   const readingBlocks = reading.blocks
+  const pageModelMatches =
+    doc !== null &&
+    pageModel !== null &&
+    pageModel.documentId === doc.fingerprint &&
+    pageModel.pageIndex === pageIndex &&
+    pageModel.revision === modelRevision
+  const railBlocks = pageModelMatches ? readingBlocks : []
   const saveOrdinals = useMemo(() => exportOrdinals(readingBlocks), [readingBlocks])
   const readingUnits = reading.units
   const unitById = useMemo(
@@ -2634,6 +3323,116 @@ export function PdfReaderPage({ t }) {
   const currentScale = pageScale
   const activeLines = pageModel?.paragraphs.find((paragraph) => paragraph.id === activeParagraph)?.lines ?? []
   const docFingerprint = doc?.fingerprint ?? ''
+  const sourceToken = [
+    doc?.sessionId ?? 0,
+    pageIndex,
+    modelRevision,
+    renderNonce,
+    renderState,
+    Math.round((pageSize?.width ?? 0) * 100),
+    Math.round((pageSize?.height ?? 0) * 100),
+  ].join(':')
+  foregroundBusyRef.current =
+    doc === null ||
+    renderState !== 'ready' ||
+    pageModel === null ||
+    pageModel.documentId !== doc.fingerprint ||
+    pageModel.pageIndex !== pageIndex ||
+    pageModel.revision !== modelRevision ||
+    progress?.running === true
+
+  const railMaybeComplete = useCallback((binding) => {
+    if (binding === null || binding === undefined) return
+    if (railExcludedRef.current === `${binding.request.id}:${binding.renderVersion}`) return
+    const rail = railReadinessRef.current
+    if (!rail.isComplete() || rail.isRecorded()) return
+    afterNextPaint(() => {
+      if (perfBindingRef.current !== binding) return
+      if (perfRequestRef.current !== binding.request) return
+      const meta = docRef.current
+      if (meta === null || meta.sessionId !== binding.sessionId) return
+      if (pageIndexRef.current !== binding.pageIndex) return
+      if (modelRevisionRef.current !== binding.revision) return
+      if (!rail.isComplete() || !rail.markRecorded()) return
+      if (railExcludedRef.current === `${binding.request.id}:${binding.renderVersion}`) return
+      markPerfStage(binding.request, 'rail', {
+        page: binding.pageIndex,
+        reason: 'visible-cards',
+      })
+    })
+  }, [])
+
+  const currentBindingMatches = useCallback((binding) => {
+    if (binding === null || perfRequestRef.current !== binding.request) return false
+    const meta = docRef.current
+    if (meta === null || meta.sessionId !== binding.sessionId) return false
+    if (pageIndexRef.current !== binding.pageIndex) return false
+    if (modelRevisionRef.current !== binding.revision) return false
+    return railReadinessRef.current.matches({
+      requestId: binding.request.id,
+      renderVersion: binding.renderVersion,
+      pageIndex: binding.pageIndex,
+      sessionId: binding.sessionId,
+      revision: binding.revision,
+    })
+  }, [])
+
+  const handlePreviewReady = useCallback(
+    (cardId, kind = 'preview') => {
+      const binding = perfBindingRef.current
+      if (!currentBindingMatches(binding)) return
+      const result = railReadinessRef.current.recordReady(cardId, kind)
+      if (!result.accepted) return
+      if (result.preload === true) {
+        recordPerfCountFor(binding.perfEpoch, 'rail:preload-ready', 1)
+      }
+      if (result.visible === true && result.completes === true) {
+        railMaybeComplete(binding)
+      }
+    },
+    [currentBindingMatches, railMaybeComplete],
+  )
+
+  const handlePreviewUpgrade = useCallback(
+    (cardId) => {
+      const binding = perfBindingRef.current
+      if (!currentBindingMatches(binding)) return
+      const result = railReadinessRef.current.recordUpgrade(cardId)
+      if (result.visible === true) {
+        recordPerfCountFor(binding.perfEpoch, 'rail:hd-upgrade', 1)
+      }
+    },
+    [currentBindingMatches],
+  )
+
+  const handlePreviewError = useCallback(
+    (cardId) => {
+      const binding = perfBindingRef.current
+      if (!currentBindingMatches(binding)) return
+      const result = railReadinessRef.current.recordError(cardId)
+      if (result.accepted === true && result.visible === true) {
+        recordPerfCountFor(binding.perfEpoch, 'rail:errors', 1)
+      }
+    },
+    [currentBindingMatches],
+  )
+
+  const handlePreviewPresence = useCallback(
+    (cardId, presence) => {
+      const binding = perfBindingRef.current
+      if (!currentBindingMatches(binding)) return
+      const rail = railReadinessRef.current
+      if (!rail.isLocked()) return
+      if (
+        presence?.visible === true &&
+        !rail.isVisibleAtLock(cardId) &&
+        rail.recordReentry(cardId)
+      ) {
+        recordPerfCountFor(binding.perfEpoch, 'rail:reentry', 1)
+      }
+    },
+    [currentBindingMatches],
+  )
   const pageOverrides = useMemo(
     () => pageOverridesFor(equationOverrides, docFingerprint, pageIndex),
     [docFingerprint, equationOverrides, pageIndex],
@@ -2802,36 +3601,162 @@ export function PdfReaderPage({ t }) {
     }
   }, [narrowLayout, leftOpen, railTab, searchOverlayOpen])
 
+  // Outline resolution belongs to one document session and can be cancelled
+  // without affecting the page canvas or its caches.
   useEffect(() => {
+    outlineAbortRef.current?.abort()
+    outlineAbortRef.current = null
+    outlineRunRef.current = null
     if (doc === null) {
+      setOutlineState({ status: 'idle', sessionId: 0, entries: [] })
       setReferences({ status: 'idle', heading: '', pageIndex: null, entries: [] })
       return undefined
     }
     const controller = new AbortController()
+    outlineAbortRef.current = controller
+    setOutlineState({ status: 'loading', sessionId: doc.sessionId, entries: [] })
     setReferences({ status: 'loading', heading: '', pageIndex: null, entries: [] })
-    extractReferences(doc.pdf, doc.outline, { signal: controller.signal })
-      .then((result) => {
+    return () => {
+      controller.abort()
+      if (outlineAbortRef.current === controller) outlineAbortRef.current = null
+    }
+  }, [doc])
+
+  // Wait until the target page is visible, then resolve destinations in idle
+  // batches. The document object identity never changes, so this cannot trigger
+  // another page paint or clear the raster caches.
+  useEffect(() => {
+    const meta = doc
+    if (
+      meta === null ||
+      renderState !== 'ready' ||
+      pageModel === null ||
+      pageModel.documentId !== meta.fingerprint ||
+      pageModel.pageIndex !== pageIndex ||
+      pageModel.revision !== modelRevision
+    ) {
+      return
+    }
+    if (outlineRunRef.current === meta) return
+    const controller = outlineAbortRef.current
+    if (controller === null || controller.signal.aborted) return
+    outlineRunRef.current = meta
+    const load = async () => {
+      try {
+        const result = await loadOutlineState(meta.pdf, resolveOutline, {
+          signal: controller.signal,
+          batchSize: 4,
+          waitForIdle: (signal) =>
+            waitForIdleSlot(signal, () => foregroundBusyRef.current),
+        })
+        if (controller.signal.aborted || docRef.current !== meta) return
+        if (result.status === 'error') {
+          console.warn('pdf-math-reader: outline resolution failed')
+        }
+        setOutlineState({
+          status: result.status,
+          sessionId: meta.sessionId,
+          entries: result.entries,
+        })
+      } catch (error) {
+        if (controller.signal.aborted || docRef.current !== meta || isAbort(error)) return
+        console.warn('pdf-math-reader: outline resolution failed', error)
+        setOutlineState({ status: 'error', sessionId: meta.sessionId, entries: [] })
+      }
+    }
+    load()
+  }, [doc, pageIndex, pageModel, modelRevision, renderState])
+
+  // Reference scanning starts only after the outline resolved or failed. It
+  // yields to idle slots before every page and reuses the viewer's shared text
+  // requests without promoting scan pages in the hot text cache.
+  useEffect(() => {
+    const meta = doc
+    if (meta === null) return undefined
+    if (
+      outlineState.sessionId !== meta.sessionId ||
+      (outlineState.status !== 'ready' && outlineState.status !== 'error')
+    ) {
+      return undefined
+    }
+    const controller = new AbortController()
+    setReferences({ status: 'loading', heading: '', pageIndex: null, entries: [] })
+    const load = async () => {
+      try {
+        const library = await loadPdfJs()
         if (controller.signal.aborted) return
+        const result = await extractReferences(meta.pdf, outlineState.entries, {
+          signal: controller.signal,
+          library,
+          readPageText: (pageIndex, page) =>
+            pageTextContent(meta, pageIndex, page, { cache: false }),
+          beforePage: () =>
+            waitForIdleSlot(controller.signal, () => foregroundBusyRef.current),
+        })
+        if (controller.signal.aborted || docRef.current !== meta) return
         setReferences({
           status: 'ready',
           heading: result?.heading ?? '',
           pageIndex: result?.pageIndex ?? null,
           entries: Array.isArray(result?.entries) ? result.entries : [],
         })
-      })
-      .catch((error) => {
-        if (controller.signal.aborted) return
+      } catch (error) {
+        if (controller.signal.aborted || docRef.current !== meta || isAbort(error)) return
         console.warn('pdf-math-reader: reference extraction failed', error)
         setReferences({ status: 'error', heading: '', pageIndex: null, entries: [] })
-      })
+      }
+    }
+    load()
     return () => controller.abort()
-  }, [doc])
+  }, [doc, outlineState])
 
   useEffect(() => {
     if (railTab === 'references' && references.entries.length === 0) {
       setRailTab('outline')
     }
   }, [railTab, references.entries.length])
+
+  // Preview pixels and queued HD crops belong to the open document session.
+  // Drop them when the document closes/changes or the right rail goes away.
+  useEffect(() => {
+    const cache = previewCacheRef.current
+    const tasks = previewTasksRef.current
+    tasks.clear()
+    if (doc === null) {
+      cache.clear()
+      recordPerfGauge('previewCacheBytes', 0)
+      return
+    }
+    cache.dropWhere((entry) => entry.sessionId !== doc.sessionId)
+    recordPerfGauge('previewCacheBytes', cache.stats().bytes)
+  }, [doc])
+
+  useEffect(() => {
+    if (doc === null) return
+    if (!rightOpen || rightTab !== 'translation') {
+      previewTasksRef.current.clear()
+      previewCacheRef.current.clear()
+      recordPerfGauge('previewCacheBytes', 0)
+      if (perfEnabled()) {
+        const binding = perfBindingRef.current
+        if (binding !== null) {
+          const key = `${binding.request.id}:${binding.renderVersion}`
+          if (railExcludedRef.current !== key) {
+            railExcludedRef.current = key
+            recordPerfCountFor(binding.perfEpoch, 'rail:disabled', 1)
+          }
+        }
+      }
+    }
+  }, [doc, rightOpen, rightTab])
+
+  useEffect(() => {
+    if (doc === null) return
+    previewCacheRef.current.dropWhere(
+      (entry) => entry.sessionId !== doc.sessionId || entry.pageIndex !== pageIndex,
+    )
+    recordPerfGauge('previewCacheBytes', previewCacheRef.current.stats().bytes)
+  }, [doc, pageIndex])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -2923,6 +3848,51 @@ export function PdfReaderPage({ t }) {
     const meta = doc
     let cancelled = false
     const controller = new AbortController()
+    const tracing = perfEnabled()
+    const perfEpoch = tracing ? perfSessionId() : 0
+    const renderVersion = tracing ? (renderVersionRef.current += 1) : 0
+    const perfReq = tracing ? perfRequestRef.current : null
+    let perfBound = false
+    if (tracing) {
+      if (perfReq !== null) {
+        const activeRequest = perfReq.record?.outcome === null
+        const unboundRequest = perfReq.renderVersion === undefined
+        if (activeRequest || unboundRequest) {
+          perfReq.renderVersion = renderVersion
+          perfBindingRef.current = {
+            request: perfReq,
+            renderVersion,
+            pageIndex,
+            sessionId: meta.sessionId,
+            revision: modelRevision,
+            perfEpoch,
+          }
+          railReadinessRef.current.begin({
+            requestId: perfReq.id,
+            renderVersion,
+            pageIndex,
+            sessionId: meta.sessionId,
+            revision: modelRevision,
+          })
+          perfBound = true
+        } else {
+          // Width changes, corrections or other unrequested repaints must not
+          // append stages to an older completed request.
+          perfBindingRef.current = null
+        }
+      } else {
+        perfBindingRef.current = null
+      }
+    } else {
+      perfBindingRef.current = null
+    }
+    // Any new paint invalidates the previous text-layer completion marker.
+    // The returned ticket carries this paint's binding/version into the async
+    // text-layer completion.
+    const paintTicket = textLayerTrackerRef.current.beginPaint(
+      perfBound ? perfBindingRef.current : null,
+      renderVersion,
+    )
 
     // Resolve the cache hit before any await: a page that is already parsed swaps
     // in immediately, while `renderState` stays 'loading' until the target page's
@@ -2946,6 +3916,9 @@ export function PdfReaderPage({ t }) {
     } else {
       const base = modelBaseSize(cachedModel)
       const scale = pageDisplayScale(base.width, viewerWidth, zoomMode, zoom)
+      // The model's content is unchanged; align its revision marker with the
+      // document's current revision before mounting any crop for it.
+      cachedModel.revision = modelRevision
       setPageModel(cachedModel)
       setPageSize({ width: base.width * scale, height: base.height * scale })
       setPageScale(scale)
@@ -2956,6 +3929,9 @@ export function PdfReaderPage({ t }) {
     const paintTextLayer = async (library, textContent, viewport) => {
       const container = textLayerRef.current
       if (container === null || typeof library.TextLayer !== 'function') return
+      const hasText =
+        Array.isArray(textContent?.items) &&
+        textContent.items.some((item) => typeof item?.str === 'string' && item.str.trim() !== '')
       try {
         container.replaceChildren()
         // PDF.js TextLayer positions glyphs with
@@ -2976,10 +3952,21 @@ export function PdfReaderPage({ t }) {
         if (cancelled) {
           textLayer.cancel()
           container.replaceChildren()
+        } else if (perfEnabled()) {
+          const written = paintTicket.complete({
+            pageIndex,
+            sessionId: meta.sessionId,
+            revision: modelRevision,
+            mode: hasText ? 'text' : 'empty',
+          })
+          if (written) setTextLayerTick((value) => value + 1)
         }
       } catch (error) {
         if (!cancelled && !isAbort(error)) {
           console.warn('pdf-math-reader: text layer failed', error)
+          if (perfEnabled() && paintTicket.fail()) {
+            recordPerfCountFor(perfEpoch, 'textLayer:failed', 1)
+          }
         }
       }
     }
@@ -2993,25 +3980,59 @@ export function PdfReaderPage({ t }) {
      * the version keeps an older capture from replacing a newer one.
      */
     const rememberRaster = (snapshot, scale, ratio, version) => {
-      if (snapshot === null || snapshot === undefined) return
-      snapshot
-        .then((bitmap) => {
-          if (bitmap === null || bitmap === undefined) return
-          if (docRef.current !== meta) {
-            releaseRaster({ bitmap })
-            return
-          }
-          writeRaster(meta, pageIndex, {
-            bitmap,
-            bytes: bitmap.width * bitmap.height * 4,
-            ratio,
-            scale,
-            version,
-          })
+      storeRasterSnapshot({
+        snapshot,
+        meta,
+        pageIndex,
+        docRef,
+        perfEpoch,
+        scale,
+        ratio,
+        version,
+      })
+    }
+
+    let visibleMarked = false
+    const markVisibleAfterPaint = (reason) => {
+      if (visibleMarked) return
+      visibleMarked = true
+      if (!perfBound || perfReq === null) return
+      afterNextPaint(() => {
+        if (cancelled || perfRequestRef.current !== perfReq) return
+        if (
+          perfBindingRef.current === null ||
+          perfBindingRef.current.request !== perfReq ||
+          perfBindingRef.current.renderVersion !== renderVersion
+        ) {
+          return
+        }
+        markPerfStage(perfReq, 'visible', {
+          page: pageIndex,
+          pixelWidth: canvasRef.current?.width ?? 0,
+          pixelHeight: canvasRef.current?.height ?? 0,
+          reason,
         })
-        .catch(() => {
-          // Losing a snapshot only costs the next visit a re-render.
+        finishPerfRequest(perfReq, 'completed', { page: pageIndex })
+      })
+    }
+    const markHdAfterPaint = (reason) => {
+      if (!perfBound || perfReq === null) return
+      afterNextPaint(() => {
+        if (cancelled || perfRequestRef.current !== perfReq) return
+        if (
+          perfBindingRef.current === null ||
+          perfBindingRef.current.request !== perfReq ||
+          perfBindingRef.current.renderVersion !== renderVersion
+        ) {
+          return
+        }
+        markPerfStage(perfReq, 'hd', {
+          page: pageIndex,
+          pixelWidth: canvasRef.current?.width ?? 0,
+          pixelHeight: canvasRef.current?.height ?? 0,
+          reason,
         })
+      })
     }
 
     const run = async () => {
@@ -3030,6 +4051,17 @@ export function PdfReaderPage({ t }) {
 
         const ratio = pdfPixelRatio()
         const version = (rasterSeqRef.current += 1)
+        const source = {
+          documentId: meta.fingerprint,
+          sessionId: meta.sessionId,
+          pageIndex,
+          revision: modelRevision,
+          scale,
+          ratio,
+          pageWidth: base.width,
+          pageHeight: base.height,
+          kind: 'page',
+        }
         // A raster that cannot be cached is not worth one snapshot copy: the
         // reader still renders it, it just never enters the cache.
         const snapshotWanted =
@@ -3053,14 +4085,27 @@ export function PdfReaderPage({ t }) {
               viewport.width,
               viewport.height,
               controller.signal,
+              { source },
             )
             if (cancelled) return
             setRenderState('ready')
             painted = exactRaster ? 'exact' : 'preview'
+            recordPerfCountFor(
+              perfEpoch,
+              exactRaster ? 'rasterHit:exact' : 'rasterHit:preview',
+              1,
+            )
+            if (exactRaster) {
+              markVisibleAfterPaint('exact-hit')
+              markHdAfterPaint('exact-hit')
+            } else {
+              markVisibleAfterPaint('preview-hit')
+            }
           } catch (error) {
             if (cancelled || controller.signal.aborted || isAbort(error)) return
             // A released or unreadable raster degrades to a normal render.
             console.warn('pdf-math-reader: cached raster failed', error)
+            painted = 'none'
           }
         }
         if (painted !== 'exact') {
@@ -3071,6 +4116,7 @@ export function PdfReaderPage({ t }) {
             const offscreen = document.createElement('canvas')
             const result = await renderPdfPage(page, offscreen, scale, controller.signal, {
               snapshot: snapshotWanted,
+              source,
             })
             // Cache the page before any cancellation check: the pixels are this
             // page's, and a page the reader just left is exactly what the next
@@ -3083,10 +4129,12 @@ export function PdfReaderPage({ t }) {
               viewport.width,
               viewport.height,
               controller.signal,
+              { source },
             )
           } else {
             const result = await renderPdfPage(page, canvas, scale, controller.signal, {
               snapshot: snapshotWanted,
+              source,
             })
             rememberRaster(result.snapshot, scale, ratio, version)
           }
@@ -3094,6 +4142,12 @@ export function PdfReaderPage({ t }) {
           // The page must be readable even when text extraction or the text layer
           // fails; those are separate, non-fatal steps below.
           setRenderState('ready')
+          if (painted === 'preview') {
+            markHdAfterPaint('preview-upgrade')
+          } else {
+            markVisibleAfterPaint('miss')
+            markHdAfterPaint('miss')
+          }
         }
 
         if (cachedModel === undefined) {
@@ -3107,6 +4161,7 @@ export function PdfReaderPage({ t }) {
             // A page with unreadable text still has to be readable as a picture.
             console.warn('pdf-math-reader: text extraction failed', error)
             textContent = undefined
+            recordPerfCountFor(perfEpoch, 'text:failed', 1)
           }
           if (cancelled) return
           // Start the selection layer without waiting for it: on a text-dense page
@@ -3133,6 +4188,7 @@ export function PdfReaderPage({ t }) {
           if (docRef.current !== meta) return
           model.documentId = meta.fingerprint
           model.pageIndex = pageIndex
+          model.revision = modelRevision
           // A model built from a failed extraction must not be cached: the next
           // visit would hit it and keep an empty reading column even though text
           // extraction may succeed then. A page that legitimately has zero text
@@ -3148,12 +4204,15 @@ export function PdfReaderPage({ t }) {
           } catch (error) {
             console.warn('pdf-math-reader: text extraction failed', error)
             textContent = undefined
+            recordPerfCountFor(perfEpoch, 'text:failed', 1)
           }
           if (cancelled || textContent === undefined) return
           void paintTextLayer(library, textContent, viewport)
         }
       } catch (error) {
         if (cancelled || controller.signal.aborted || isAbort(error)) return
+        failPerfRequest(perfReq)
+        recordPerfCountFor(perfEpoch, 'render:failed', 1)
         setRenderError(error?.message ?? ttRef.current('error.render'))
         setRenderState('error')
       }
@@ -3167,6 +4226,153 @@ export function PdfReaderPage({ t }) {
       textLayerTaskRef.current = null
     }
   }, [doc, modelRevision, pageIndex, zoomMode, zoom, viewerWidth, renderNonce])
+
+  useEffect(() => startPerfObserver(), [])
+
+  useEffect(() => {
+    if (!perfEnabled()) return undefined
+    const meta = doc
+    const binding = perfBindingRef.current
+    if (
+      meta === null ||
+      binding === null ||
+      perfRequestRef.current !== binding.request ||
+      renderState !== 'ready' ||
+      pageModel === null ||
+      pageModel.documentId !== meta.fingerprint ||
+      pageModel.pageIndex !== pageIndex ||
+      pageModel.revision !== modelRevision ||
+      binding.pageIndex !== pageIndex ||
+      binding.sessionId !== meta.sessionId ||
+      binding.revision !== modelRevision
+    ) {
+      return undefined
+    }
+    const marker = textLayerTrackerRef.current.read(binding, {
+      pageIndex,
+      sessionId: meta.sessionId,
+      revision: modelRevision,
+    })
+    if (marker === null) return undefined
+    const mode = marker.mode
+    return afterNextPaint(() => {
+      if (perfBindingRef.current !== binding) return
+      if (perfRequestRef.current !== binding.request) return
+      if (!textLayerTrackerRef.current.isCurrentMarker(marker)) return
+      markPerfStage(binding.request, 'interactive', { page: pageIndex, reason: mode })
+    })
+  }, [doc, modelRevision, pageIndex, pageModel, renderState, textLayerTick])
+
+  // Fix the actually visible card set once after the first layout of the bound
+  // render version. Cards in the preload margin are counted separately. Rail
+  // events are recorded only for this request/render version.
+  useEffect(() => {
+    if (!perfEnabled()) return undefined
+    const meta = doc
+    const binding = perfBindingRef.current
+    if (
+      meta === null ||
+      binding === null ||
+      perfRequestRef.current !== binding.request ||
+      binding.sessionId !== meta.sessionId ||
+      binding.pageIndex !== pageIndex ||
+      binding.revision !== modelRevision
+    ) {
+      return undefined
+    }
+    if (!rightOpen || rightTab !== 'translation') {
+      const key = `${binding.request.id}:${binding.renderVersion}`
+      if (railExcludedRef.current !== key) {
+        railExcludedRef.current = key
+        recordPerfCountFor(binding.perfEpoch, 'rail:disabled', 1)
+      }
+      return undefined
+    }
+    if (railExcludedRef.current === `${binding.request.id}:${binding.renderVersion}`) {
+      return undefined
+    }
+    if (
+      renderState !== 'ready' ||
+      pageModel === null ||
+      pageModel.documentId !== meta.fingerprint ||
+      pageModel.pageIndex !== pageIndex ||
+      pageModel.revision !== modelRevision
+    ) {
+      return undefined
+    }
+    const rail = railReadinessRef.current
+    if (
+      !rail.matches({
+        requestId: binding.request.id,
+        renderVersion: binding.renderVersion,
+        pageIndex: binding.pageIndex,
+        sessionId: binding.sessionId,
+        revision: binding.revision,
+      }) ||
+      rail.isLocked()
+    ) {
+      return undefined
+    }
+    let cancelled = false
+    const frame = window.requestAnimationFrame(() => {
+      if (cancelled) return
+      if (perfBindingRef.current !== binding || perfRequestRef.current !== binding.request) {
+        return
+      }
+      if (railExcludedRef.current === `${binding.request.id}:${binding.renderVersion}`) {
+        return
+      }
+      const container = rightScrollRef.current
+      if (container === null) return
+      const viewport = container.getBoundingClientRect()
+      const cards = [...container.querySelectorAll('[data-pmr-preview-id]')].map((element) => ({
+        id: element.getAttribute('data-pmr-preview-id'),
+        rect: element.getBoundingClientRect(),
+      }))
+      const { visible, preload } = classifyRailCards(cards, viewport, 240)
+      const locked = rail.lock(visible, preload)
+      if (!locked.locked) return
+      recordPerfCountFor(binding.perfEpoch, 'rail:visible-cards', locked.visibleCount)
+      if (locked.preloadCount > 0) {
+        recordPerfCountFor(binding.perfEpoch, 'rail:preload', locked.preloadCount)
+      }
+      if (locked.preloadReadyCount > 0) {
+        recordPerfCountFor(
+          binding.perfEpoch,
+          'rail:preload-ready',
+          locked.preloadReadyCount,
+        )
+      }
+      if (locked.noCards) {
+        recordPerfCountFor(
+          binding.perfEpoch,
+          locked.preloadCount > 0 ? 'rail:no-visible-cards' : 'rail:no-cards',
+          1,
+        )
+        return
+      }
+      if (locked.errorCount > 0) {
+        recordPerfCountFor(binding.perfEpoch, 'rail:errors', locked.errorCount)
+      }
+      if (locked.complete) railMaybeComplete(binding)
+    })
+    return () => {
+      cancelled = true
+      window.cancelAnimationFrame(frame)
+    }
+  }, [
+    doc,
+    modelRevision,
+    pageIndex,
+    pageModel,
+    railMaybeComplete,
+    renderState,
+    rightOpen,
+    rightTab,
+    sourceToken,
+    zoom,
+    zoomMode,
+  ])
 
   const cancelPrefetch = useCallback(() => {
     const state = prefetchRef.current
@@ -3190,6 +4396,7 @@ export function PdfReaderPage({ t }) {
     async (targetPage, controller) => {
       const meta = docRef.current
       if (meta === null || targetPage < 0 || targetPage >= meta.numPages) return
+      const perfEpoch = perfSessionId()
       // Forward reading is the priority: read-ahead is only for the page directly
       // in front. If the reader already moved on, skip the work entirely instead
       // of spending it on a page they will not turn to next.
@@ -3252,32 +4459,20 @@ export function PdfReaderPage({ t }) {
       const { snapshot } = await renderPdfPage(page, canvas, scale, controller.signal, {
         snapshot: true,
       })
-      if (snapshot === null) return
-      snapshot
-        .then((bitmap) => {
-          if (bitmap === null || bitmap === undefined) return
-          if (docRef.current !== meta) {
-            releaseRaster({ bitmap })
-            return
-          }
-          // The copy may outlive the turn it was made for: if the reader has gone
-          // back or jumped away, keeping this raster would evict the page they are
-          // about to read next. Drop it instead.
-          if (!lookaheadIsUseful(targetPage, pageIndexRef.current)) {
-            releaseRaster({ bitmap })
-            return
-          }
-          writeRaster(meta, targetPage, {
-            bitmap,
-            bytes: bitmap.width * bitmap.height * 4,
-            ratio,
-            scale,
-            version,
-          })
-        })
-        .catch(() => {
-          // Read-ahead stays an optimization even when the copy fails.
-        })
+      storeRasterSnapshot({
+        snapshot,
+        meta,
+        pageIndex: targetPage,
+        docRef,
+        perfEpoch,
+        scale,
+        ratio,
+        version,
+        // The copy may outlive the turn it was made for: if the reader has gone
+        // back or jumped away, keeping this raster would evict the page they are
+        // about to read next. Drop it instead.
+        shouldKeep: () => lookaheadIsUseful(targetPage, pageIndexRef.current),
+      })
     },
     [viewerWidth, zoom, zoomMode],
   )
@@ -3370,12 +4565,24 @@ export function PdfReaderPage({ t }) {
       translationAbortRef.current?.abort()
       selectionAbortRef.current?.abort()
       searchAbortRef.current?.abort()
+      cancelPerfRequest(perfRequestRef.current)
+      perfRequestRef.current = null
+      previewTasksRef.current?.clear()
+      previewCacheRef.current?.clear()
       const meta = docRef.current
       docRef.current = null
       disposeCaches(meta)
       if (meta !== null) meta.pdf.destroy?.().catch?.(() => {})
     }
   }, [cancelPrefetch])
+
+  const startPerfAction = useCallback((kind, page, details = {}) => {
+    const previous = perfRequestRef.current
+    if (previous !== null) supersedePerfRequest(previous)
+    const request = beginPerfRequest(kind, { page, ...details })
+    perfRequestRef.current = request
+    return request
+  }, [])
 
   const closeDocument = useCallback(() => {
     openTaskRef.current += 1
@@ -3387,6 +4594,8 @@ export function PdfReaderPage({ t }) {
     searchAbortRef.current?.abort()
     searchAbortRef.current = null
     searchSeqRef.current += 1
+    cancelPerfRequest(perfRequestRef.current)
+    perfRequestRef.current = null
     const meta = docRef.current
     docRef.current = null
     setDoc(null)
@@ -3404,7 +4613,10 @@ export function PdfReaderPage({ t }) {
     setActiveEquation(null)
     setEquationSelectMode(false)
     setEquationRect(null)
-    equationImageCacheRef.current.clear()
+    previewTasksRef.current.clear()
+    previewCacheRef.current.clear()
+    recordPerfGauge('previewCacheBytes', 0)
+    setOutlineState({ status: 'idle', sessionId: 0, entries: [] })
     setOpenError('')
     disposeCaches(meta)
     if (meta !== null) meta.pdf.destroy?.().catch?.(() => {})
@@ -3426,8 +4638,15 @@ export function PdfReaderPage({ t }) {
       selectionAbortRef.current?.abort()
       const previous = docRef.current
       docRef.current = null
+      previewTasksRef.current.clear()
+      previewCacheRef.current.clear()
+      recordPerfGauge('previewCacheBytes', 0)
       disposeCaches(previous)
       if (previous !== null) previous.pdf.destroy?.().catch?.(() => {})
+      cancelPerfRequest(perfRequestRef.current)
+      perfRequestRef.current = null
+      startPerfSession()
+      const perfRequest = startPerfAction('open', 0)
       setDoc(null)
       setPageModel(null)
       setPageSize(null)
@@ -3443,15 +4662,9 @@ export function PdfReaderPage({ t }) {
       setActiveEquation(null)
       setEquationSelectMode(false)
       setEquationRect(null)
-      equationImageCacheRef.current.clear()
       setOpening(true)
       try {
         const pdf = await openPdf(file, tt('pdf.passwordPrompt'))
-        if (taskId !== openTaskRef.current) {
-          await pdf.destroy?.().catch?.(() => {})
-          return
-        }
-        const outline = await resolveOutline(pdf, await pdf.getOutline().catch(() => null))
         if (taskId !== openTaskRef.current) {
           await pdf.destroy?.().catch?.(() => {})
           return
@@ -3462,7 +4675,7 @@ export function PdfReaderPage({ t }) {
           name: file.name,
           fingerprint: fileFingerprint(file),
           numPages: pdf.numPages,
-          outline,
+          sessionId: (documentSessionSeqRef.current += 1),
           ...createPageCaches(),
         }
         const restored = readingPositionFor(
@@ -3475,6 +4688,7 @@ export function PdfReaderPage({ t }) {
         setPageIndex(restored ?? 0)
         setOpening(false)
         setRenderState('loading')
+        markPerfStage(perfRequest, 'document-ready', { page: restored ?? 0 })
         notify(
           restored !== null && restored > 0
             ? tt('toast.resumed', { page: restored + 1 })
@@ -3482,12 +4696,13 @@ export function PdfReaderPage({ t }) {
         )
       } catch (error) {
         if (taskId !== openTaskRef.current) return
+        failPerfRequest(perfRequest)
         setOpening(false)
         setOpenError(error?.message ?? tt('error.open'))
         setRenderState('idle')
       }
     },
-    [cancelPrefetch, notify, tt],
+    [cancelPrefetch, notify, startPerfAction, tt],
   )
 
   const pickFile = useCallback(() => {
@@ -3506,9 +4721,12 @@ export function PdfReaderPage({ t }) {
   const goToPage = useCallback(
     (next) => {
       if (pageCount === 0) return
-      setPageIndex(clamp(next, 0, pageCount - 1))
+      const target = clamp(next, 0, pageCount - 1)
+      if (target === pageIndexRef.current) return
+      startPerfAction('page', target)
+      setPageIndex(target)
     },
-    [pageCount],
+    [pageCount, startPerfAction],
   )
 
   const commitPageDraft = useCallback(() => {
@@ -3525,8 +4743,9 @@ export function PdfReaderPage({ t }) {
       releaseRaster(entry)
       meta.bitmapCache?.delete?.(pageIndex)
     }
+    startPerfAction('page', pageIndex, { reason: 'retry' })
     setRenderNonce((value) => value + 1)
-  }, [pageIndex])
+  }, [pageIndex, startPerfAction])
 
   const openSearch = useCallback(() => {
     if (narrowLayout) {
@@ -3602,7 +4821,7 @@ export function PdfReaderPage({ t }) {
   }, [runSearch])
 
   useEffect(() => {
-    if (doc === null) return undefined
+    if (doc === null || !settings.wheelPageTurn) return undefined
     const element = viewerRef.current
     if (element === null) return undefined
     const onWheel = (event) => {
@@ -3623,15 +4842,46 @@ export function PdfReaderPage({ t }) {
     }
     element.addEventListener('wheel', onWheel, { passive: false })
     return () => element.removeEventListener('wheel', onWheel)
-  }, [doc, goToPage, pageCount, pageIndex])
+  }, [doc, goToPage, pageCount, pageIndex, settings.wheelPageTurn])
 
   const zoomStep = useCallback(
     (factor) => {
+      const plan = planZoomStep(currentScale, factor)
+      if (!plan.changed) {
+        recordPerfCount('perf:unchanged', 1)
+        setZoomMode('custom')
+        setZoom(plan.scale)
+        return
+      }
+      startPerfAction('zoom', pageIndexRef.current)
       setZoomMode('custom')
-      setZoom(clamp(currentScale * factor, 0.35, 4))
+      setZoom(plan.scale)
     },
-    [currentScale],
+    [currentScale, startPerfAction],
   )
+
+  const fitView = useCallback(() => {
+    const base = pageModel === null ? null : modelBaseSize(pageModel)
+    const nextScale = base === null
+      ? currentScale
+      : pageDisplayScale(base.width, viewerWidth, 'fit', zoom)
+    const plan = planFitView(currentScale, nextScale, zoomMode)
+    if (!plan.changed) {
+      recordPerfCount('perf:unchanged', 1)
+      if (plan.setFitMode) setZoomMode('fit')
+      return
+    }
+    startPerfAction('zoom', pageIndex)
+    setZoomMode('fit')
+  }, [
+    currentScale,
+    pageIndex,
+    pageModel,
+    startPerfAction,
+    viewerWidth,
+    zoom,
+    zoomMode,
+  ])
 
   useEffect(() => {
     if (doc === null) return undefined
@@ -3649,16 +4899,6 @@ export function PdfReaderPage({ t }) {
         clearTextSelection()
         return
       }
-      if (event.key === 'ArrowLeft') {
-        event.preventDefault()
-        goToPage(pageIndex - 1)
-        return
-      }
-      if (event.key === 'ArrowRight') {
-        event.preventDefault()
-        goToPage(pageIndex + 1)
-        return
-      }
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         event.preventDefault()
         const element = viewerRef.current
@@ -3671,17 +4911,21 @@ export function PdfReaderPage({ t }) {
         }
         return
       }
-      if (key === 'a') {
+      if (!settings.keyboardPageTurn) return
+      if (event.key === 'ArrowLeft' || key === 'a') {
         event.preventDefault()
         goToPage(pageIndex - 1)
-      } else if (key === 'd') {
+      } else if (event.key === 'ArrowRight' || key === 'd') {
         event.preventDefault()
         goToPage(pageIndex + 1)
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [clearTextSelection, doc, regionEdit, figureSelectMode, goToPage, pageIndex])
+  }, [
+    clearTextSelection, doc, regionEdit, figureSelectMode, goToPage, pageIndex,
+    settings.keyboardPageTurn,
+  ])
 
   // Ctrl/Cmd+F belongs to the open document rather than the browser page, but
   // not while the user is typing in a note, the glossary, or another editor.
@@ -3870,10 +5114,10 @@ export function PdfReaderPage({ t }) {
       // PDF pixels: the text items, the raw figure detection and the page raster
       // stay valid and are reused when the page is rebuilt.
       invalidateModel(meta, pageIndex)
-      const prefix = `${fingerprint}:${pageIndex}:`
-      for (const key of [...equationImageCacheRef.current.keys()]) {
-        if (key.startsWith(prefix)) equationImageCacheRef.current.delete(key)
-      }
+      previewCacheRef.current.dropWhere(
+        (entry) => entry.sessionId === meta.sessionId && entry.pageIndex === pageIndex,
+      )
+      recordPerfGauge('previewCacheBytes', previewCacheRef.current.stats().bytes)
       setTranslations((previous) => {
         if (!(pageIndex in previous)) return previous
         const next = { ...previous }
@@ -4410,9 +5654,10 @@ export function PdfReaderPage({ t }) {
         return
       }
       pendingSearchScrollRef.current = { pageIndex: page.pageIndex, rect }
+      startPerfAction('page', page.pageIndex)
       setPageIndex(page.pageIndex)
     },
-    [pageIndex, scrollToPageRect],
+    [pageIndex, scrollToPageRect, startPerfAction],
   )
 
   // Landing on the target page is asynchronous (cached model or fresh render),
@@ -4465,10 +5710,11 @@ export function PdfReaderPage({ t }) {
       setFocusRequest(request)
       if (note.pageIndex !== pageIndex) {
         setActiveParagraph(null)
+        startPerfAction('page', note.pageIndex)
         setPageIndex(note.pageIndex)
       }
     },
-    [activeParagraph, clearTextSelection, pageIndex],
+    [activeParagraph, clearTextSelection, pageIndex, startPerfAction],
   )
 
   const applyReturnScroll = useCallback((target) => {
@@ -4492,9 +5738,10 @@ export function PdfReaderPage({ t }) {
     } else {
       pendingScrollRef.current = target
       setActiveParagraph(null)
+      startPerfAction('page', target.pageIndex)
       setPageIndex(target.pageIndex)
     }
-  }, [applyReturnScroll, pageIndex, returnTarget])
+  }, [applyReturnScroll, pageIndex, returnTarget, startPerfAction])
 
   useEffect(() => {
     const request = pendingFocusRef.current
@@ -4779,9 +6026,8 @@ export function PdfReaderPage({ t }) {
 
     const onKeyDown = (event) => {
       if (
-        event.defaultPrevented || event.repeat || event.isComposing ||
-        event.metaKey || event.ctrlKey || event.altKey || event.shiftKey ||
-        event.key.toLowerCase() !== 't' || isEditableTarget(event.target)
+        event.defaultPrevented || isEditableTarget(event.target) ||
+        translationKeyFromEvent(event) !== settings.translationKey
       ) return
       event.preventDefault()
       translateCurrentPage()
@@ -4791,6 +6037,7 @@ export function PdfReaderPage({ t }) {
   }, [
     doc, pageBusy, paragraphs.length, regionEdit, figureSelectMode, equationSelectMode,
     settingsOpen, exportOpen, skillsOpen, searchOverlayOpen, translateCurrentPage,
+    settings.translationKey,
   ])
 
   const retryUnit = useCallback(
@@ -5218,7 +6465,7 @@ export function PdfReaderPage({ t }) {
       }
       for (const block of pageBlocks) {
         try {
-          const cropBox = block.type === 'figure' ? block.bbox : block.imageBbox ?? block.bbox
+          const cropBox = regionCropBox(block)
           const result = await renderEquationCrop(pdfPage, cropBox, {
             displayWidth: Math.min(
               1400,
@@ -5844,7 +7091,7 @@ ${body}
                   type="button"
                   className="pmr-btn"
                   style={{ height: 26, padding: '0 6px', fontSize: 10.5, fontVariantNumeric: 'tabular-nums' }}
-                  onClick={() => setZoomMode('fit')}
+                  onClick={fitView}
                   title={tt('action.fit')}
                 >
                   {Math.round(currentScale * 100)}%
@@ -5879,8 +7126,8 @@ ${body}
                 type="button"
                 className="pmr-btn pmr-btn-primary"
                 onClick={translateCurrentPage}
-                aria-keyshortcuts="T"
-                title={`${hasPageTranslation ? tt('action.retranslatePage') : tt('action.translatePage')} (T)`}
+                aria-keyshortcuts={settings.translationKey}
+                title={`${hasPageTranslation ? tt('action.retranslatePage') : tt('action.translatePage')} (${settings.translationKey})`}
                 disabled={paragraphs.length === 0 || pageBusy || progress?.running}
               >
                 {pageBusy ? <span className="pmr-spinner" /> : <Icon name="languages" size={14} />}
@@ -6052,8 +7299,12 @@ ${body}
                     />
                   )
                 ) : railTab === 'outline' ? (
-                  doc.outline.length > 0 ? (
-                    doc.outline.map((entry) => (
+                  outlineState.status === 'loading' || outlineState.sessionId !== doc.sessionId ? (
+                    <div className="pmr-empty-note">{tt('rail.loadingOutline')}</div>
+                  ) : outlineState.status === 'error' ? (
+                    <div className="pmr-empty-note">{tt('rail.outlineFailed')}</div>
+                  ) : outlineState.entries.length > 0 ? (
+                    outlineState.entries.map((entry) => (
                       <button
                         key={entry.id}
                         type="button"
@@ -6138,6 +7389,39 @@ ${body}
 
           <main className="pmr-viewer">
             <div className="pmr-viewer-scroll" ref={viewerRef}>
+              {settings.edgePageTurn && pageSize !== null && !figureSelectMode &&
+                !equationSelectMode && regionEdit === null && (
+                  <div
+                    className="pmr-page-turns"
+                    style={{
+                      maxWidth: pageSize.width,
+                      top: `min(50%, ${22 + pageSize.height / 2}px)`,
+                    }}
+                  >
+                    {pageIndex > 0 && (
+                      <button
+                        type="button"
+                        className="pmr-page-turn pmr-page-prev"
+                        aria-label={tt('action.prev')}
+                        title={tt('action.prev')}
+                        onClick={() => goToPage(pageIndex - 1)}
+                      >
+                        <Icon name="left" size={64} strokeWidth={1.3} />
+                      </button>
+                    )}
+                    {pageIndex < pageCount - 1 && (
+                      <button
+                        type="button"
+                        className="pmr-page-turn pmr-page-next"
+                        aria-label={tt('action.next')}
+                        title={tt('action.next')}
+                        onClick={() => goToPage(pageIndex + 1)}
+                      >
+                        <Icon name="right" size={64} strokeWidth={1.3} />
+                      </button>
+                    )}
+                  </div>
+                )}
               <div className="pmr-stage">
                 <div
                   className="pmr-page"
@@ -6512,7 +7796,7 @@ ${body}
 
               {rightTab === 'translation' && (
                 <>
-              <div className="pmr-tr-scroll" data-mode={viewMode}>
+              <div className="pmr-tr-scroll" data-mode={viewMode} ref={rightScrollRef}>
                 {progress?.running && (
                   <div className="pmr-tr-hint" style={{ marginTop: 0, marginBottom: 8 }}>
                     <span className="pmr-spinner" />
@@ -6558,10 +7842,10 @@ ${body}
                       </div>
                     )}
                     {(waitingForTranslation
-                      ? readingBlocks.filter(
+                      ? railBlocks.filter(
                           (block) => block.type === 'equation' || block.type === 'figure',
                         )
-                      : readingBlocks
+                      : railBlocks
                     ).map((block) => {
                       if (block.type === 'equation') {
                         return (
@@ -6571,9 +7855,15 @@ ${body}
                             equation={block}
                             pdf={doc.pdf}
                             documentName={doc.name}
-                            fingerprint={docFingerprint}
+                            documentId={doc.fingerprint}
+                            sessionId={doc.sessionId}
                             pageIndex={pageIndex}
-                            cache={equationImageCacheRef}
+                            pageWidth={pageModel.pageWidth}
+                            pageHeight={pageModel.pageHeight}
+                            previewCache={previewCacheRef.current}
+                            previewTasks={previewTasksRef.current}
+                            sourceCanvasRef={canvasRef}
+                            sourceToken={sourceToken}
                             cacheVersion={modelRevision}
                             active={activeEquation === block.id}
                             onLocate={focusEquation}
@@ -6581,6 +7871,10 @@ ${body}
                             onAdjust={beginRegionEdit}
                             onCopy={copyText}
                             onNotify={notify}
+                            onPreviewReady={handlePreviewReady}
+                            onPreviewUpgrade={handlePreviewUpgrade}
+                            onPreviewError={handlePreviewError}
+                            onPresence={handlePreviewPresence}
                             saveOrdinal={saveOrdinals.get(block.id) ?? 0}
                           />
                         )
@@ -6593,9 +7887,15 @@ ${body}
                             figure={block}
                             pdf={doc.pdf}
                             documentName={doc.name}
-                            fingerprint={docFingerprint}
+                            documentId={doc.fingerprint}
+                            sessionId={doc.sessionId}
                             pageIndex={pageIndex}
-                            cache={equationImageCacheRef}
+                            pageWidth={pageModel.pageWidth}
+                            pageHeight={pageModel.pageHeight}
+                            previewCache={previewCacheRef.current}
+                            previewTasks={previewTasksRef.current}
+                            sourceCanvasRef={canvasRef}
+                            sourceToken={sourceToken}
                             cacheVersion={modelRevision}
                             active={activeEquation === block.id}
                             onLocate={focusEquation}
@@ -6604,6 +7904,10 @@ ${body}
                             onRestore={restoreFigure}
                             onCopy={copyText}
                             onNotify={notify}
+                            onPreviewReady={handlePreviewReady}
+                            onPreviewUpgrade={handlePreviewUpgrade}
+                            onPreviewError={handlePreviewError}
+                            onPresence={handlePreviewPresence}
                             saveOrdinal={saveOrdinals.get(block.id) ?? 0}
                           />
                         )
@@ -7082,7 +8386,12 @@ ${body}
         {doc !== null && (
           <span className="pmr-foot-item">{tt('status.zoom', { percent: Math.round(currentScale * 100) })}</span>
         )}
-        {doc !== null && <span className="pmr-foot-item">{tt('status.shortcuts')}</span>}
+        {doc !== null && (
+          <span className="pmr-foot-item">
+            {settings.keyboardPageTurn && tt('status.pageKeys')}
+            {tt('status.shortcuts', { key: settings.translationKey })}
+          </span>
+        )}
         <span className="pmr-foot-item">{doc !== null ? 'PDF.js · local' : 'PDFMathTranslate-inspired'}</span>
       </footer>
 

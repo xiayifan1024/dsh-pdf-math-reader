@@ -22,6 +22,8 @@ import {
 } from './figures.js'
 import { fontIsBold, markBoldText, normalizeBoldRanges } from './emphasis.js'
 import { mathToken } from '../lib/placeholders.js'
+import { clearCanvasSource, setCanvasSource } from './canvas-source.js'
+import { perfElapsed, perfSessionId, perfTick, recordPerfCountFor } from './perf.js'
 
 const ASSET_BASE = '/pdf-reader/assets'
 let libraryPromise
@@ -29,6 +31,8 @@ let libraryPromise
 export function loadPdfJs() {
   if (libraryPromise !== undefined) return libraryPromise
   libraryPromise = (async () => {
+    const started = perfTick()
+    const perfEpoch = perfSessionId()
     // pdf.mjs still assigns a compatibility global. Save and restore whatever
     // the document-preview plugin installed so two PDF.js majors can coexist.
     const previous = globalThis.pdfjsLib
@@ -52,6 +56,7 @@ export function loadPdfJs() {
     }
     // The worker includes PDF font names in text styles for emphasis detection.
     library.GlobalWorkerOptions.workerSrc = `${ASSET_BASE}/pdf.worker.min.mjs?v=2`
+    recordPerfCountFor(perfEpoch, 'pdfjs.load', 1, perfElapsed(started))
     return library
   })().catch((error) => {
     libraryPromise = undefined
@@ -121,6 +126,9 @@ function pumpThumbnailQueue() {
         context.setTransform(ratio, 0, 0, ratio, 0, 0)
         context.fillStyle = '#ffffff'
         context.fillRect(0, 0, viewport.width, viewport.height)
+        const perfEpoch = perfSessionId()
+        const renderStarted = perfTick()
+        recordPerfCountFor(perfEpoch, 'renderAttempt:thumbnail', 1)
         const task = job.page.render({ canvasContext: context, viewport })
         const cancel = () => task.cancel()
         if (job.signal !== undefined) {
@@ -129,6 +137,7 @@ function pumpThumbnailQueue() {
         }
         try {
           await task.promise
+          recordPerfCountFor(perfEpoch, 'render:thumbnail', 1, perfElapsed(renderStarted))
         } finally {
           job.signal?.removeEventListener?.('abort', cancel)
         }
@@ -191,6 +200,9 @@ export function renderPdfPage(page, canvas, scale, signal, options = {}) {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
     const viewport = page.getViewport({ scale })
     const ratio = pdfPixelRatio()
+    // The canvas element survives a page turn; drop any claim about its old
+    // pixels before the buffer is overwritten.
+    clearCanvasSource(canvas)
     canvas.width = Math.max(1, Math.floor(viewport.width * ratio))
     canvas.height = Math.max(1, Math.floor(viewport.height * ratio))
     canvas.style.width = `${viewport.width}px`
@@ -199,6 +211,9 @@ export function renderPdfPage(page, canvas, scale, signal, options = {}) {
     context.setTransform(ratio, 0, 0, ratio, 0, 0)
     context.fillStyle = '#ffffff'
     context.fillRect(0, 0, viewport.width, viewport.height)
+    const perfEpoch = perfSessionId()
+    const renderStarted = perfTick()
+    recordPerfCountFor(perfEpoch, 'renderAttempt:page', 1)
     const task = page.render({ canvasContext: context, viewport })
     const cancel = () => task.cancel()
     if (signal !== undefined) {
@@ -207,9 +222,12 @@ export function renderPdfPage(page, canvas, scale, signal, options = {}) {
     }
     try {
       await task.promise
+      signal?.throwIfAborted?.()
     } finally {
       signal?.removeEventListener?.('abort', cancel)
     }
+    if (options.source !== undefined) setCanvasSource(canvas, options.source)
+    recordPerfCountFor(perfEpoch, 'render:page', 1, perfElapsed(renderStarted))
     return {
       viewport,
       snapshot: options.snapshot === true ? copyCanvas(canvas) : null,
@@ -234,9 +252,10 @@ async function copyCanvas(canvas) {
  * target viewport's CSS size: a raster captured at another scale is stretched to
  * the page box while it serves as a preview, and a matching one is already exact.
  */
-export function drawPdfRaster(canvas, image, width, height, signal) {
+export function drawPdfRaster(canvas, image, width, height, signal, options = {}) {
   return enqueueCanvas(canvas, async () => {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+    clearCanvasSource(canvas)
     const pixelWidth = Math.max(1, Math.round(image.width))
     const pixelHeight = Math.max(1, Math.round(image.height))
     canvas.width = pixelWidth
@@ -248,7 +267,11 @@ export function drawPdfRaster(canvas, image, width, height, signal) {
     context.setTransform(1, 0, 0, 1, 0, 0)
     context.fillStyle = '#ffffff'
     context.fillRect(0, 0, pixelWidth, pixelHeight)
+    const perfEpoch = perfSessionId()
+    const drawStarted = perfTick()
     context.drawImage(image, 0, 0)
+    if (options.source !== undefined) setCanvasSource(canvas, options.source)
+    recordPerfCountFor(perfEpoch, 'blit:raster', 1, perfElapsed(drawStarted))
     return { width, height }
   })
 }
@@ -295,9 +318,13 @@ export function rotateRegionBox(page, bbox, rotationDelta = 0) {
  * `options.rotation` adds a viewer-only rotation (0/90/180/270) on top of the
  * page's intrinsic `/Rotate`, without touching the reader's page orientation.
  */
-export async function renderEquationCrop(page, bbox, options = {}, signal) {
-  signal?.throwIfAborted()
+export async function renderEquationCropCanvas(page, bbox, options = {}, signal) {
+  if (signal?.aborted === true) {
+    signal.throwIfAborted?.()
+    throw new DOMException('Aborted', 'AbortError')
+  }
   const target = rotateRegionBox(page, bbox, options.rotation)
+  const perfEpoch = perfSessionId()
   const metrics = cropMetrics(target.box, options)
   const canvas = document.createElement('canvas')
   canvas.width = metrics.pixelWidth
@@ -315,6 +342,12 @@ export async function renderEquationCrop(page, bbox, options = {}, signal) {
   }
   if (target.rotation !== undefined) viewportOptions.rotation = target.rotation
   const viewport = page.getViewport(viewportOptions)
+  const renderStarted = perfTick()
+  recordPerfCountFor(
+    perfEpoch,
+    options.purpose === 'preview-hd' ? 'renderAttempt:preview-hd' : 'renderAttempt:crop',
+    1,
+  )
   const task = page.render({ canvasContext: context, viewport })
   const cancel = () => task.cancel()
   if (signal !== undefined) {
@@ -330,13 +363,40 @@ export async function renderEquationCrop(page, bbox, options = {}, signal) {
   } finally {
     signal?.removeEventListener?.('abort', cancel)
   }
+  recordPerfCountFor(
+    perfEpoch,
+    options.purpose === 'preview-hd' ? 'render:preview-hd' : 'render:crop',
+    1,
+    perfElapsed(renderStarted),
+  )
   return {
-    dataUrl: canvas.toDataURL('image/png'),
+    canvas,
     width: metrics.displayWidth,
     height: metrics.displayHeight,
     pixelWidth: metrics.pixelWidth,
     pixelHeight: metrics.pixelHeight,
     renderScale: metrics.renderScale,
+  }
+}
+
+/**
+ * Render an equation region and encode it as PNG for exports and legacy
+ * callers. Interactive previews use `renderEquationCropCanvas` instead so
+ * they never pay for synchronous PNG encoding.
+ */
+export async function renderEquationCrop(page, bbox, options = {}, signal) {
+  const perfEpoch = perfSessionId()
+  const result = await renderEquationCropCanvas(page, bbox, options, signal)
+  const encodeStarted = perfTick()
+  const dataUrl = result.canvas.toDataURL('image/png')
+  recordPerfCountFor(perfEpoch, 'encode:png', 1, perfElapsed(encodeStarted))
+  return {
+    dataUrl,
+    width: result.width,
+    height: result.height,
+    pixelWidth: result.pixelWidth,
+    pixelHeight: result.pixelHeight,
+    renderScale: result.renderScale,
   }
 }
 
@@ -954,11 +1014,33 @@ export async function extractPageModel(page, scale = 1, identity = undefined, op
   return model
 }
 
-/** Resolve an outline into a flat list with depth and a 0-based page index. */
-export async function resolveOutline(document, outline) {
+function outlineAbortError() {
+  return new DOMException('Aborted', 'AbortError')
+}
+
+/**
+ * Resolve an outline into a flat list with depth and a 0-based page index.
+ *
+ * `options.signal` and `options.waitForIdle(signal)` let the reader interleave
+ * destination lookups with idle slots and stop cleanly when the document is
+ * closed. `options.batchSize` controls how many nodes are resolved per slot.
+ */
+export async function resolveOutline(document, outline, options = {}) {
   if (!Array.isArray(outline) || outline.length === 0) return []
+  const signal = options.signal
+  const waitForIdle = options.waitForIdle
+  const batchSize = Number.isInteger(options.batchSize) && options.batchSize > 0
+    ? options.batchSize : 4
   const output = []
   const seen = new Set()
+  let processed = 0
+
+  const checkAborted = () => {
+    if (signal?.aborted === true) {
+      signal.throwIfAborted?.()
+      throw outlineAbortError()
+    }
+  }
 
   const pageIndexFor = async (dest) => {
     try {
@@ -974,13 +1056,20 @@ export async function resolveOutline(document, outline) {
   const walk = async (nodes, depth) => {
     for (const node of nodes) {
       if (output.length >= 400) return
+      checkAborted()
       const title = typeof node?.title === 'string' ? node.title.trim() : ''
       if (title === '') continue
       const key = `${depth}:${title}:${output.length}`
       if (seen.has(key)) continue
       seen.add(key)
       const pageIndex = await pageIndexFor(node.dest)
+      checkAborted()
       output.push({ id: `o${output.length}`, title, depth, pageIndex })
+      processed += 1
+      if (typeof waitForIdle === 'function' && processed % batchSize === 0) {
+        await waitForIdle(signal)
+        checkAborted()
+      }
       if (Array.isArray(node.items) && node.items.length > 0 && depth < 8) {
         await walk(node.items, depth + 1)
       }

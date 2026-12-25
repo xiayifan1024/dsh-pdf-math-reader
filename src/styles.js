@@ -353,6 +353,7 @@ export const CSS = mathCss + String.raw`
 
 .pmr-viewer {
   position: relative;
+  container-type: size;
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
@@ -361,12 +362,54 @@ export const CSS = mathCss + String.raw`
   overflow: hidden;
   background: var(--dsw-alias-bg-layer-2);
 }
+/* Keep the controls inside the scroller so wheel events still reach the PDF. */
+.pmr-page-turns {
+  position: sticky;
+  z-index: 5;
+  left: 18px;
+  width: 100%;
+  height: 0;
+  margin-inline: auto;
+  pointer-events: none;
+  container-type: inline-size;
+}
+.pmr-page-turns .pmr-page-turn {
+  position: absolute;
+  top: 0;
+  transform: translateY(-50%);
+  display: grid;
+  place-items: center;
+  width: clamp(28px, 7cqw, 88px);
+  height: clamp(88px, 30cqh, 340px);
+  padding: 0;
+  border: 1px solid rgba(30,41,59,.12);
+  border-radius: 14px;
+  background: rgba(30,41,59,.08);
+  color: #475569;
+  pointer-events: auto;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity .15s ease;
+}
+.pmr-page-turn svg { width: 100%; height: auto; }
+.pmr-page-prev { left: 1%; }
+.pmr-page-next { right: 1%; }
+.pmr-page-turn:active { background: rgba(30,41,59,.16); }
+.pmr-page-turn:hover, .pmr-page-turn:focus-visible { opacity: 1; }
+@media (hover: none) {
+  .pmr-page-turns .pmr-page-turn { opacity: .8; }
+}
 .pmr-viewer-scroll { flex: 1 1 auto; overflow: auto; padding: 22px 18px 34px; min-height: 0; }
 .pmr-stage { display: flex; justify-content: center; align-items: flex-start; min-width: min-content; }
 .pmr-page {
   position: relative;
   flex: 0 0 auto;
   background: #fff;
+  /* PDFs are always white paper; selection marks must not follow the host
+     theme's brand color (R6). */
+  --pmr-pdf-selection-stroke: #111827;
+  --pmr-pdf-selection-fill: rgba(15, 23, 42, .10);
+  --pmr-pdf-selection-halo: rgba(255, 255, 255, .85);
   box-shadow: 0 1px 2px rgba(0,0,0,.18), 0 12px 34px rgba(0,0,0,.16);
   border-radius: 1px;
   overflow: hidden;
@@ -1064,13 +1107,14 @@ export const CSS = mathCss + String.raw`
   z-index: 5;
   cursor: crosshair;
   touch-action: none;
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 5%, transparent);
+  background: rgba(15, 23, 42, .04);
 }
 .pmr-eq-box {
   position: absolute;
-  border: 1.5px dashed var(--dsw-alias-brand-primary);
+  border: 1.5px dashed var(--pmr-pdf-selection-stroke, #111827);
   border-radius: 2px;
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 14%, transparent);
+  background: var(--pmr-pdf-selection-fill, rgba(15, 23, 42, .10));
+  box-shadow: 0 0 0 1px var(--pmr-pdf-selection-halo, rgba(255, 255, 255, .85));
   pointer-events: none;
 }
 .pmr-fig-editor {
@@ -1081,10 +1125,12 @@ export const CSS = mathCss + String.raw`
 }
 .pmr-fig-editor-box {
   position: absolute;
-  border: 1.5px solid var(--dsw-alias-brand-primary);
+  border: 1.5px solid var(--pmr-pdf-selection-stroke, #111827);
   border-radius: 2px;
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 10%, transparent);
-  box-shadow: 0 0 0 9999px rgba(15, 23, 42, .22);
+  background: var(--pmr-pdf-selection-fill, rgba(15, 23, 42, .10));
+  box-shadow:
+    0 0 0 1px var(--pmr-pdf-selection-halo, rgba(255, 255, 255, .85)),
+    0 0 0 9999px rgba(15, 23, 42, .22);
   cursor: move;
   touch-action: none;
   pointer-events: auto;
@@ -1094,9 +1140,10 @@ export const CSS = mathCss + String.raw`
   width: 10px;
   height: 10px;
   margin: -5px 0 0 -5px;
-  border: 1.5px solid var(--dsw-alias-brand-primary);
+  border: 1.5px solid var(--pmr-pdf-selection-stroke, #111827);
   border-radius: 2px;
   background: #fff;
+  box-shadow: 0 0 0 1px var(--pmr-pdf-selection-halo, rgba(255, 255, 255, .85));
   pointer-events: auto;
   touch-action: none;
 }
@@ -1340,6 +1387,8 @@ export const CSS = mathCss + String.raw`
   box-shadow: 0 18px 50px rgba(0,0,0,.22);
 }
 .pmr-settings h2 { margin: 0 0 12px; font-size: 13px; font-weight: 650; }
+.pmr-turn-option { display: flex; align-items: center; gap: 7px; padding: 4px 0; cursor: pointer; font-size: 12px; }
+.pmr-turn-option input { margin: 0; cursor: pointer; }
 .pmr-field { margin-bottom: 12px; }
 .pmr-label { display: block; margin-bottom: 5px; font-size: 11px; font-weight: 600; color: var(--dsw-alias-label-secondary); }
 .pmr-textarea {

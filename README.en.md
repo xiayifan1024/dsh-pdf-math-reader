@@ -69,6 +69,7 @@ same panel.
   narrow and the rail is hidden, search appears as a floating panel.
 - Reading position is stored per document fingerprint: reopening the same PDF, even after a page
   reload, returns to the page you last read. Settings offers **Clear reading positions**.
+- Under **Settings → PDF page navigation**, independently toggle wheel navigation, keyboard navigation and side buttons. All three default to on. Hover halfway down either side of the PDF pane to reveal the corresponding button.
 - `←` / `→` turn pages and `↑` / `↓` scroll the current page; `A` / `D` also turn pages.
 - The mouse wheel scrolls within a page; scrolling past the top or bottom turns to the previous or
   next page (with a 1-second cooldown).
@@ -305,7 +306,7 @@ and the `dsh.profile.bundles` entry together, or use `remove_bundle` in the Plug
 |---|---|
 | Previous / next page | `←` / `→`, or `A` / `D` |
 | Scroll the current page up / down | `↑` / `↓` |
-| Translate the current page or retranslate it if already translated | `T` |
+| Translate the current page or retranslate it if already translated | Defaults to `T`. Click the shortcut field in Settings and press a key such as `End` or `/`. Page-turn keys are reserved. |
 | Open document search | `Ctrl` / `Cmd` + `F` |
 | Wheel paging | Keep scrolling after reaching the top / bottom; 1-second cooldown |
 | Clear paragraph highlight, selection and equation box | `Esc` |

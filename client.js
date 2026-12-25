@@ -4440,6 +4440,20 @@ var PdfMathReaderPlugin = (() => {
     );
   }
 
+  // src/translation-key.js
+  var DEFAULT_TRANSLATION_KEY = "T";
+  var NAVIGATION_KEYS = /* @__PURE__ */ new Set(["Home", "End", "PageUp", "PageDown", "Insert", "Delete"]);
+  function normalizeTranslationKey(key) {
+    if (NAVIGATION_KEYS.has(key)) return key;
+    if (typeof key !== "string" || !/^[!-~]$/.test(key)) return null;
+    const normalized = key.toUpperCase();
+    return normalized === "A" || normalized === "D" ? null : normalized;
+  }
+  function translationKeyFromEvent(event) {
+    if (event.repeat || event.isComposing || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return null;
+    return normalizeTranslationKey(event.key);
+  }
+
   // lib/chat-settings.js
   var CHAT_TOKEN_STEPS = [2048, 4096, 8192, 16384, 32768, 65536];
   function normalizeChatTokens(value, fallback = 8192) {
@@ -6245,12 +6259,310 @@ var PdfMathReaderPlugin = (() => {
     return value;
   }
 
+  // src/canvas-source.js
+  var canvasSources = /* @__PURE__ */ new WeakMap();
+  function clearCanvasSource(canvas) {
+    if (canvas !== null && canvas !== void 0 && typeof canvas === "object") {
+      canvasSources.delete(canvas);
+    }
+  }
+  function setCanvasSource(canvas, source) {
+    if (canvas === null || canvas === void 0 || typeof canvas !== "object") return;
+    if (source === null || typeof source !== "object") {
+      canvasSources.delete(canvas);
+      return;
+    }
+    canvasSources.set(canvas, { ...source });
+  }
+  function readCanvasSource(canvas) {
+    if (canvas === null || canvas === void 0 || typeof canvas !== "object") return void 0;
+    return canvasSources.get(canvas);
+  }
+  function canvasSourceMatches(source, expected) {
+    if (source === null || source === void 0 || source === false) return false;
+    if (expected === null || expected === void 0) return false;
+    if (source.documentId !== expected.documentId) return false;
+    if (source.sessionId !== expected.sessionId) return false;
+    if (source.pageIndex !== expected.pageIndex) return false;
+    if (expected.revision !== void 0 && source.revision !== expected.revision) return false;
+    if (expected.kind !== void 0 && source.kind !== expected.kind) return false;
+    if (expected.scale !== void 0 && (typeof source.scale !== "number" || Math.abs(source.scale - expected.scale) > 1e-3)) {
+      return false;
+    }
+    if (expected.ratio !== void 0 && (typeof source.ratio !== "number" || Math.abs(source.ratio - expected.ratio) > 1e-3)) {
+      return false;
+    }
+    if (expected.pageWidth !== void 0 && (typeof source.pageWidth !== "number" || Math.abs(source.pageWidth - expected.pageWidth) > 1e-3)) {
+      return false;
+    }
+    if (expected.pageHeight !== void 0 && (typeof source.pageHeight !== "number" || Math.abs(source.pageHeight - expected.pageHeight) > 1e-3)) {
+      return false;
+    }
+    return true;
+  }
+
+  // src/perf.js
+  var MAX_EVENTS = 4e3;
+  var MAX_STAGES_PER_REQUEST = 16;
+  var ALLOWED_DETAILS = /* @__PURE__ */ new Set([
+    "page",
+    "pixelWidth",
+    "pixelHeight",
+    "width",
+    "height",
+    "cacheBytes",
+    "count",
+    "reason",
+    "version"
+  ]);
+  var events = [];
+  var counters = /* @__PURE__ */ new Map();
+  var gauges = /* @__PURE__ */ new Map();
+  var requestSummary = /* @__PURE__ */ new Map();
+  var currentSession = "anonymous-0";
+  var sessionCounter = 0;
+  var sessionEpochCounter = 1;
+  var currentSessionEpoch = 1;
+  var currentSessionStartedAt = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+  var requestCounter = 0;
+  var longTaskObserver = null;
+  function isDevBuild() {
+    if (false) return globalThis.__PMR_DEV__ === true;
+    return false;
+  }
+  function perfEnabled() {
+    if (!isDevBuild()) return false;
+    if (globalThis.__PMR_PERF__ === false) return false;
+    try {
+      if (globalThis.window?.localStorage?.getItem("pdf-math-reader.perf") === "0") {
+        return false;
+      }
+    } catch {
+    }
+    return true;
+  }
+  function perfNow() {
+    if (typeof performance !== "undefined" && typeof performance.now === "function") {
+      return performance.now();
+    }
+    return Date.now();
+  }
+  function perfTick() {
+    return perfEnabled() ? perfNow() : 0;
+  }
+  function perfElapsed(started) {
+    return started > 0 ? perfNow() - started : 0;
+  }
+  function clearSessionState() {
+    events = [];
+    counters = /* @__PURE__ */ new Map();
+    gauges = /* @__PURE__ */ new Map();
+    requestSummary = /* @__PURE__ */ new Map();
+    requestCounter = 0;
+  }
+  function startPerfSession() {
+    sessionCounter += 1;
+    currentSession = `session-${sessionCounter}`;
+    currentSessionEpoch = sessionEpochCounter += 1;
+    currentSessionStartedAt = perfNow();
+    clearSessionState();
+    return currentSession;
+  }
+  function perfSessionId() {
+    return perfEnabled() ? currentSessionEpoch : 0;
+  }
+  function pushEvent(event) {
+    if (!perfEnabled()) return;
+    if (events.length >= MAX_EVENTS) events.splice(0, events.length - MAX_EVENTS + 1);
+    events.push(event);
+  }
+  function cleanDetails(details) {
+    const output = {};
+    if (details === null || typeof details !== "object") return output;
+    for (const key of ALLOWED_DETAILS) {
+      const value = details[key];
+      if (typeof value === "number" && Number.isFinite(value)) output[key] = value;
+      else if (key === "reason" && typeof value === "string") output[key] = value.slice(0, 60);
+    }
+    return output;
+  }
+  function beginPerfRequest(kind, details = {}) {
+    if (!perfEnabled()) return null;
+    requestCounter += 1;
+    const startedAt = perfNow();
+    const request = {
+      id: `request-${requestCounter}`,
+      kind: String(kind),
+      session: currentSession,
+      startedAt,
+      lastStageAt: startedAt,
+      outcome: null,
+      renderVersion: void 0,
+      record: null
+    };
+    const record = {
+      id: request.id,
+      kind: request.kind,
+      session: request.session,
+      startedAt,
+      sessionEpoch: currentSessionEpoch,
+      outcome: null,
+      stages: [],
+      stageKeys: /* @__PURE__ */ new Set()
+    };
+    request.record = record;
+    pushEvent({
+      type: "request-start",
+      requestId: request.id,
+      session: request.session,
+      kind: request.kind,
+      ...cleanDetails(details)
+    });
+    return request;
+  }
+  function markPerfStage(request, stage, details = {}) {
+    if (request === null || request === void 0 || !perfEnabled()) return false;
+    const record = request.record;
+    if (record === null || record === void 0 || record.sessionEpoch !== currentSessionEpoch) {
+      return false;
+    }
+    if (record.outcome === "superseded" || record.outcome === "cancelled") return false;
+    if (record.outcome === "failed" || record.outcome === "unchanged") return false;
+    const name = String(stage);
+    if (record.stageKeys.has(name) || record.stages.length >= MAX_STAGES_PER_REQUEST) {
+      return false;
+    }
+    record.stageKeys.add(name);
+    const now = perfNow();
+    const durationMs = now - request.startedAt;
+    const stageMs = now - request.lastStageAt;
+    request.lastStageAt = now;
+    const cleaned = cleanDetails(details);
+    const version2 = Number.isFinite(request.renderVersion) ? request.renderVersion : void 0;
+    const versionDetails = version2 === void 0 ? {} : { version: version2 };
+    const stageRecord = { stage: name, durationMs, stageMs, ...cleaned, ...versionDetails };
+    record.stages.push(stageRecord);
+    pushEvent({
+      type: "stage",
+      requestId: request.id,
+      session: request.session,
+      kind: request.kind,
+      stage: name,
+      durationMs,
+      stageMs,
+      ...cleaned,
+      ...versionDetails
+    });
+    return true;
+  }
+  function summaryForKind(kind) {
+    let summary = requestSummary.get(kind);
+    if (summary === void 0) {
+      summary = { completed: 0, superseded: 0, cancelled: 0, failed: 0 };
+      requestSummary.set(kind, summary);
+    }
+    return summary;
+  }
+  function finishPerfRequest(request, outcome, details = {}) {
+    if (request === null || request === void 0 || !perfEnabled()) return false;
+    if (request.record === null || request.record === void 0) return false;
+    if (request.record.sessionEpoch !== currentSessionEpoch) return false;
+    if (request.record.outcome !== null) return false;
+    request.record.outcome = outcome;
+    const summary = summaryForKind(request.kind);
+    summary[outcome] = (summary[outcome] ?? 0) + 1;
+    pushEvent({
+      type: "request-end",
+      requestId: request.id,
+      session: request.session,
+      kind: request.kind,
+      outcome,
+      durationMs: perfNow() - request.startedAt,
+      ...cleanDetails(details),
+      ...Number.isFinite(request.renderVersion) ? { version: request.renderVersion } : {}
+    });
+    return true;
+  }
+  function supersedePerfRequest(request) {
+    return finishPerfRequest(request, "superseded");
+  }
+  function cancelPerfRequest(request) {
+    return finishPerfRequest(request, "cancelled");
+  }
+  function failPerfRequest(request) {
+    return finishPerfRequest(request, "failed");
+  }
+  function recordPerfCountFor(sessionEpoch, name, count = 1, durationMs = 0) {
+    if (!perfEnabled()) return;
+    if (sessionEpoch === 0 || sessionEpoch !== currentSessionEpoch) return;
+    const key = String(name);
+    const entry = counters.get(key) ?? { count: 0, totalMs: 0, maxMs: 0 };
+    entry.count += count;
+    if (Number.isFinite(durationMs) && durationMs > 0) {
+      entry.totalMs += durationMs;
+      entry.maxMs = Math.max(entry.maxMs, durationMs);
+    }
+    counters.set(key, entry);
+  }
+  function recordPerfCount(name, count = 1, durationMs = 0) {
+    recordPerfCountFor(perfSessionId(), name, count, durationMs);
+  }
+  function recordPerfGaugeFor(sessionEpoch, name, value) {
+    if (!perfEnabled()) return;
+    if (sessionEpoch === 0 || sessionEpoch !== currentSessionEpoch) return;
+    if (!Number.isFinite(value)) return;
+    const key = String(name);
+    const entry = gauges.get(key) ?? { value: 0, peak: 0 };
+    entry.value = value;
+    entry.peak = Math.max(entry.peak, value);
+    gauges.set(key, entry);
+  }
+  function recordPerfGauge(name, value) {
+    recordPerfGaugeFor(perfSessionId(), name, value);
+  }
+  function startPerfObserver() {
+    if (!perfEnabled()) return () => {
+    };
+    if (longTaskObserver !== null) return () => stopPerfObserver();
+    if (typeof PerformanceObserver !== "function") return () => {
+    };
+    try {
+      longTaskObserver = new PerformanceObserver((list2) => {
+        if (!perfEnabled()) return;
+        const sessionEpoch = currentSessionEpoch;
+        const sessionStartedAt = currentSessionStartedAt;
+        for (const entry of list2.getEntries()) {
+          if (entry.startTime < sessionStartedAt) continue;
+          recordPerfCountFor(sessionEpoch, "longTask", 1, entry.duration);
+          pushEvent({
+            type: "longtask",
+            session: currentSession,
+            durationMs: Math.round(entry.duration * 10) / 10
+          });
+        }
+      });
+      longTaskObserver.observe({ entryTypes: ["longtask"] });
+    } catch {
+      longTaskObserver = null;
+    }
+    return () => stopPerfObserver();
+  }
+  function stopPerfObserver() {
+    try {
+      longTaskObserver?.disconnect?.();
+    } catch {
+    }
+    longTaskObserver = null;
+  }
+
   // src/pdf.js
   var ASSET_BASE = "/pdf-reader/assets";
   var libraryPromise;
   function loadPdfJs() {
     if (libraryPromise !== void 0) return libraryPromise;
     libraryPromise = (async () => {
+      const started = perfTick();
+      const perfEpoch = perfSessionId();
       const previous = globalThis.pdfjsLib;
       let module;
       try {
@@ -6271,6 +6583,7 @@ var PdfMathReaderPlugin = (() => {
         throw new Error("PDF.js did not expose getDocument");
       }
       library.GlobalWorkerOptions.workerSrc = `${ASSET_BASE}/pdf.worker.min.mjs?v=2`;
+      recordPerfCountFor(perfEpoch, "pdfjs.load", 1, perfElapsed(started));
       return library;
     })().catch((error3) => {
       libraryPromise = void 0;
@@ -6327,6 +6640,9 @@ var PdfMathReaderPlugin = (() => {
           context.setTransform(ratio, 0, 0, ratio, 0, 0);
           context.fillStyle = "#ffffff";
           context.fillRect(0, 0, viewport.width, viewport.height);
+          const perfEpoch = perfSessionId();
+          const renderStarted = perfTick();
+          recordPerfCountFor(perfEpoch, "renderAttempt:thumbnail", 1);
           const task = job.page.render({ canvasContext: context, viewport });
           const cancel = () => task.cancel();
           if (job.signal !== void 0) {
@@ -6335,6 +6651,7 @@ var PdfMathReaderPlugin = (() => {
           }
           try {
             await task.promise;
+            recordPerfCountFor(perfEpoch, "render:thumbnail", 1, perfElapsed(renderStarted));
           } finally {
             job.signal?.removeEventListener?.("abort", cancel);
           }
@@ -6376,6 +6693,7 @@ var PdfMathReaderPlugin = (() => {
       if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
       const viewport = page.getViewport({ scale: scale2 });
       const ratio = pdfPixelRatio();
+      clearCanvasSource(canvas);
       canvas.width = Math.max(1, Math.floor(viewport.width * ratio));
       canvas.height = Math.max(1, Math.floor(viewport.height * ratio));
       canvas.style.width = `${viewport.width}px`;
@@ -6384,6 +6702,9 @@ var PdfMathReaderPlugin = (() => {
       context.setTransform(ratio, 0, 0, ratio, 0, 0);
       context.fillStyle = "#ffffff";
       context.fillRect(0, 0, viewport.width, viewport.height);
+      const perfEpoch = perfSessionId();
+      const renderStarted = perfTick();
+      recordPerfCountFor(perfEpoch, "renderAttempt:page", 1);
       const task = page.render({ canvasContext: context, viewport });
       const cancel = () => task.cancel();
       if (signal !== void 0) {
@@ -6392,9 +6713,12 @@ var PdfMathReaderPlugin = (() => {
       }
       try {
         await task.promise;
+        signal?.throwIfAborted?.();
       } finally {
         signal?.removeEventListener?.("abort", cancel);
       }
+      if (options.source !== void 0) setCanvasSource(canvas, options.source);
+      recordPerfCountFor(perfEpoch, "render:page", 1, perfElapsed(renderStarted));
       return {
         viewport,
         snapshot: options.snapshot === true ? copyCanvas(canvas) : null
@@ -6409,9 +6733,10 @@ var PdfMathReaderPlugin = (() => {
       return null;
     }
   }
-  function drawPdfRaster(canvas, image2, width, height, signal) {
+  function drawPdfRaster(canvas, image2, width, height, signal, options = {}) {
     return enqueueCanvas(canvas, async () => {
       if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      clearCanvasSource(canvas);
       const pixelWidth = Math.max(1, Math.round(image2.width));
       const pixelHeight = Math.max(1, Math.round(image2.height));
       canvas.width = pixelWidth;
@@ -6423,7 +6748,11 @@ var PdfMathReaderPlugin = (() => {
       context.setTransform(1, 0, 0, 1, 0, 0);
       context.fillStyle = "#ffffff";
       context.fillRect(0, 0, pixelWidth, pixelHeight);
+      const perfEpoch = perfSessionId();
+      const drawStarted = perfTick();
       context.drawImage(image2, 0, 0);
+      if (options.source !== void 0) setCanvasSource(canvas, options.source);
+      recordPerfCountFor(perfEpoch, "blit:raster", 1, perfElapsed(drawStarted));
       return { width, height };
     });
   }
@@ -6453,9 +6782,13 @@ var PdfMathReaderPlugin = (() => {
       rotation: targetRotation
     };
   }
-  async function renderEquationCrop(page, bbox, options = {}, signal) {
-    signal?.throwIfAborted();
+  async function renderEquationCropCanvas(page, bbox, options = {}, signal) {
+    if (signal?.aborted === true) {
+      signal.throwIfAborted?.();
+      throw new DOMException("Aborted", "AbortError");
+    }
     const target = rotateRegionBox(page, bbox, options.rotation);
+    const perfEpoch = perfSessionId();
     const metrics = cropMetrics(target.box, options);
     const canvas = document.createElement("canvas");
     canvas.width = metrics.pixelWidth;
@@ -6471,6 +6804,12 @@ var PdfMathReaderPlugin = (() => {
     };
     if (target.rotation !== void 0) viewportOptions.rotation = target.rotation;
     const viewport = page.getViewport(viewportOptions);
+    const renderStarted = perfTick();
+    recordPerfCountFor(
+      perfEpoch,
+      options.purpose === "preview-hd" ? "renderAttempt:preview-hd" : "renderAttempt:crop",
+      1
+    );
     const task = page.render({ canvasContext: context, viewport });
     const cancel = () => task.cancel();
     if (signal !== void 0) {
@@ -6486,13 +6825,34 @@ var PdfMathReaderPlugin = (() => {
     } finally {
       signal?.removeEventListener?.("abort", cancel);
     }
+    recordPerfCountFor(
+      perfEpoch,
+      options.purpose === "preview-hd" ? "render:preview-hd" : "render:crop",
+      1,
+      perfElapsed(renderStarted)
+    );
     return {
-      dataUrl: canvas.toDataURL("image/png"),
+      canvas,
       width: metrics.displayWidth,
       height: metrics.displayHeight,
       pixelWidth: metrics.pixelWidth,
       pixelHeight: metrics.pixelHeight,
       renderScale: metrics.renderScale
+    };
+  }
+  async function renderEquationCrop(page, bbox, options = {}, signal) {
+    const perfEpoch = perfSessionId();
+    const result = await renderEquationCropCanvas(page, bbox, options, signal);
+    const encodeStarted = perfTick();
+    const dataUrl = result.canvas.toDataURL("image/png");
+    recordPerfCountFor(perfEpoch, "encode:png", 1, perfElapsed(encodeStarted));
+    return {
+      dataUrl,
+      width: result.width,
+      height: result.height,
+      pixelWidth: result.pixelWidth,
+      pixelHeight: result.pixelHeight,
+      renderScale: result.renderScale
     };
   }
   function isCjk(character) {
@@ -6954,10 +7314,23 @@ var PdfMathReaderPlugin = (() => {
       lines: [line]
     };
   }
-  async function resolveOutline(document2, outline) {
+  function outlineAbortError() {
+    return new DOMException("Aborted", "AbortError");
+  }
+  async function resolveOutline(document2, outline, options = {}) {
     if (!Array.isArray(outline) || outline.length === 0) return [];
+    const signal = options.signal;
+    const waitForIdle = options.waitForIdle;
+    const batchSize = Number.isInteger(options.batchSize) && options.batchSize > 0 ? options.batchSize : 4;
     const output = [];
     const seen = /* @__PURE__ */ new Set();
+    let processed = 0;
+    const checkAborted = () => {
+      if (signal?.aborted === true) {
+        signal.throwIfAborted?.();
+        throw outlineAbortError();
+      }
+    };
     const pageIndexFor = async (dest) => {
       try {
         let resolved = dest;
@@ -6971,13 +7344,20 @@ var PdfMathReaderPlugin = (() => {
     const walk = async (nodes, depth) => {
       for (const node of nodes) {
         if (output.length >= 400) return;
+        checkAborted();
         const title = typeof node?.title === "string" ? node.title.trim() : "";
         if (title === "") continue;
         const key = `${depth}:${title}:${output.length}`;
         if (seen.has(key)) continue;
         seen.add(key);
         const pageIndex = await pageIndexFor(node.dest);
+        checkAborted();
         output.push({ id: `o${output.length}`, title, depth, pageIndex });
+        processed += 1;
+        if (typeof waitForIdle === "function" && processed % batchSize === 0) {
+          await waitForIdle(signal);
+          checkAborted();
+        }
         if (Array.isArray(node.items) && node.items.length > 0 && depth < 8) {
           await walk(node.items, depth + 1);
         }
@@ -23482,6 +23862,9 @@ var PdfMathReaderPlugin = (() => {
   function readText(meta, pageIndex) {
     return readCached(meta?.textCache, pageIndex);
   }
+  function peekText(meta, pageIndex) {
+    return meta?.textCache?.get?.(pageIndex);
+  }
   function writeText(meta, pageIndex, textContent) {
     return writeCached(meta?.textCache, pageIndex, textContent, TEXT_CACHE_PAGES);
   }
@@ -23512,7 +23895,7 @@ var PdfMathReaderPlugin = (() => {
     if (!(pixelWidth > 0) || !(pixelHeight > 0)) return false;
     return pixelWidth * pixelHeight * 4 <= RASTER_CACHE_BYTES;
   }
-  function writeRaster(meta, pageIndex, entry) {
+  function writeRaster(meta, pageIndex, entry, options = {}) {
     const store = meta?.bitmapCache;
     if (store === void 0) return void 0;
     const sized = {
@@ -23543,6 +23926,11 @@ var PdfMathReaderPlugin = (() => {
       releaseRaster(store.get(oldest));
       store.delete(oldest);
     }
+    recordPerfGaugeFor(
+      options.perfEpoch ?? perfSessionId(),
+      "cacheBytes",
+      rasterBytes(store)
+    );
     return sized;
   }
   function disposeCaches(meta) {
@@ -23557,6 +23945,763 @@ var PdfMathReaderPlugin = (() => {
     meta.figureCache?.clear?.();
     meta.textTasks?.clear?.();
     meta.figureTasks?.clear?.();
+    recordPerfGauge("cacheBytes", 0);
+  }
+
+  // src/raster-snapshot.js
+  function storeRasterSnapshot({
+    snapshot,
+    meta,
+    pageIndex,
+    docRef,
+    perfEpoch,
+    scale: scale2,
+    ratio,
+    version: version2,
+    shouldKeep
+  }) {
+    if (snapshot === null || snapshot === void 0) return;
+    const sessionEpoch = perfEpoch ?? perfSessionId();
+    snapshot.then((bitmap) => {
+      if (bitmap === null || bitmap === void 0) return;
+      if (docRef.current !== meta) {
+        releaseRaster({ bitmap });
+        return;
+      }
+      if (typeof shouldKeep === "function" && !shouldKeep()) {
+        releaseRaster({ bitmap });
+        return;
+      }
+      writeRaster(
+        meta,
+        pageIndex,
+        {
+          bitmap,
+          bytes: bitmap.width * bitmap.height * 4,
+          ratio,
+          scale: scale2,
+          version: version2
+        },
+        { perfEpoch: sessionEpoch }
+      );
+    }).catch(() => {
+    });
+  }
+
+  // src/shared-tasks.js
+  function abortError() {
+    try {
+      return new DOMException("Aborted", "AbortError");
+    } catch {
+      const error3 = new Error("Aborted");
+      error3.name = "AbortError";
+      return error3;
+    }
+  }
+  function isAbortError(error3) {
+    return error3?.name === "AbortError" || error3?.name === "RenderingCancelledException";
+  }
+  function createSharedTasks({ concurrency = Infinity } = {}) {
+    const limit = Number.isFinite(concurrency) && concurrency > 0 ? Math.floor(concurrency) : Infinity;
+    const byKey = /* @__PURE__ */ new Map();
+    const slots = /* @__PURE__ */ new Set();
+    const pending = [];
+    let sequence = 0;
+    function removePending(task) {
+      const index = pending.findIndex((entry) => entry.task === task);
+      if (index >= 0) pending.splice(index, 1);
+    }
+    function rejectSubscribers(task, error3) {
+      const subscribers = [...task.subscribers];
+      task.subscribers.clear();
+      for (const subscriber of subscribers) {
+        subscriber.signal?.removeEventListener?.("abort", subscriber.onAbort);
+        subscriber.reject(error3);
+      }
+    }
+    function settle(task, error3, result) {
+      if (task.state === "settled") return;
+      task.state = "settled";
+      slots.delete(task);
+      if (byKey.get(task.key) === task) byKey.delete(task.key);
+      const subscribers = [...task.subscribers];
+      task.subscribers.clear();
+      for (const subscriber of subscribers) {
+        subscriber.signal?.removeEventListener?.("abort", subscriber.onAbort);
+        if (error3 === null) subscriber.resolve(result);
+        else subscriber.reject(error3);
+      }
+      pump();
+    }
+    function start(task) {
+      if (task.state !== "pending") return;
+      task.state = "starting";
+      slots.add(task);
+      Promise.resolve().then(() => {
+        if (task.state !== "starting" || task.cancelled === true) {
+          return Promise.reject(abortError());
+        }
+        task.state = "running";
+        return task.run({ signal: task.controller.signal });
+      }).then(
+        (result) => settle(task, null, result),
+        (error3) => settle(task, error3)
+      );
+    }
+    function pump() {
+      while (slots.size < limit && pending.length > 0) {
+        let bestIndex = 0;
+        for (let index = 1; index < pending.length; index += 1) {
+          const candidate = pending[index];
+          const best = pending[bestIndex];
+          if (candidate.priority > best.priority || candidate.priority === best.priority && candidate.sequence < best.sequence) {
+            bestIndex = index;
+          }
+        }
+        const [entry] = pending.splice(bestIndex, 1);
+        const task = entry.task;
+        if (task.state !== "pending" || byKey.get(task.key) !== task) continue;
+        task.priority = entry.priority;
+        start(task);
+      }
+    }
+    function subscribe(key, run, signal, priority = 0) {
+      if (signal?.aborted) return Promise.reject(abortError());
+      let task = byKey.get(key);
+      if (task === void 0) {
+        task = {
+          key,
+          run,
+          controller: new AbortController(),
+          subscribers: /* @__PURE__ */ new Set(),
+          priority,
+          sequence: sequence += 1,
+          state: "pending",
+          cancelled: false
+        };
+        byKey.set(key, task);
+        pending.push({ task, priority, sequence: task.sequence });
+      } else if (priority > task.priority) {
+        task.priority = priority;
+        for (const entry of pending) {
+          if (entry.task === task) entry.priority = priority;
+        }
+      }
+      let resolveSubscriber;
+      let rejectSubscriber;
+      const promise = new Promise((resolve, reject) => {
+        resolveSubscriber = resolve;
+        rejectSubscriber = reject;
+      });
+      const subscriber = {
+        resolve: resolveSubscriber,
+        reject: rejectSubscriber,
+        signal,
+        onAbort: null
+      };
+      task.subscribers.add(subscriber);
+      if (signal !== void 0 && signal !== null) {
+        subscriber.onAbort = () => {
+          if (task.subscribers.delete(subscriber) === false) return;
+          rejectSubscriber(abortError());
+          if (task.subscribers.size > 0 || task.state === "settled") return;
+          task.cancelled = true;
+          recordPerfCount("tasks:dropped", 1);
+          task.controller.abort();
+          if (byKey.get(task.key) === task) byKey.delete(task.key);
+          if (task.state === "pending") {
+            removePending(task);
+            settle(task, abortError());
+          } else if (task.state === "starting") {
+            settle(task, abortError());
+          }
+        };
+        signal.addEventListener("abort", subscriber.onAbort, { once: true });
+      }
+      pump();
+      return promise;
+    }
+    function clear() {
+      const error3 = abortError();
+      const queued = [...pending];
+      pending.length = 0;
+      for (const entry of queued) {
+        const task = entry.task;
+        if (task.state !== "pending") continue;
+        task.cancelled = true;
+        task.controller.abort();
+        task.state = "settled";
+        if (byKey.get(task.key) === task) byKey.delete(task.key);
+        rejectSubscribers(task, error3);
+      }
+      for (const task of [...slots]) {
+        task.cancelled = true;
+        task.controller.abort();
+        if (byKey.get(task.key) === task) byKey.delete(task.key);
+        rejectSubscribers(task, error3);
+      }
+      byKey.clear();
+    }
+    return {
+      subscribe,
+      clear,
+      get size() {
+        return byKey.size;
+      },
+      get pendingCount() {
+        return pending.length;
+      },
+      get activeCount() {
+        return slots.size;
+      }
+    };
+  }
+
+  // src/preview-cache.js
+  function releaseEntry(entry) {
+    if (entry === null || entry === void 0) return;
+    try {
+      if (typeof entry.close === "function") entry.close();
+      const canvas = entry.canvas ?? entry;
+      if (canvas !== null && typeof canvas === "object") {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+    } catch {
+    }
+  }
+  function createPreviewCache({ maxBytes = 24 * 1024 * 1024, maxEntries = 48 } = {}) {
+    const entries = /* @__PURE__ */ new Map();
+    let bytes = 0;
+    let peakBytes = 0;
+    let hits = 0;
+    let misses = 0;
+    function remove(key) {
+      const entry = entries.get(key);
+      if (entry === void 0) return false;
+      entries.delete(key);
+      bytes -= entry.bytes;
+      releaseEntry(entry);
+      return true;
+    }
+    function get(key) {
+      const entry = entries.get(key);
+      if (entry === void 0) {
+        misses += 1;
+        return void 0;
+      }
+      hits += 1;
+      entries.delete(key);
+      entries.set(key, entry);
+      return entry;
+    }
+    function set(key, value) {
+      const entry = {
+        canvas: value.canvas,
+        bytes: Math.max(0, value.bytes ?? 0),
+        sessionId: value.sessionId,
+        documentId: value.documentId,
+        pageIndex: value.pageIndex,
+        revision: value.revision,
+        pixelWidth: value.pixelWidth,
+        pixelHeight: value.pixelHeight,
+        width: value.width,
+        height: value.height
+      };
+      if (entry.bytes > maxBytes) {
+        return void 0;
+      }
+      const existing = entries.get(key);
+      if (existing !== void 0 && existing.canvas === entry.canvas) {
+        const previousBytes = existing.bytes;
+        Object.assign(existing, entry);
+        bytes += entry.bytes - previousBytes;
+        entries.delete(key);
+        entries.set(key, existing);
+        peakBytes = Math.max(peakBytes, bytes);
+        while (entries.size > maxEntries || bytes > maxBytes) {
+          const oldest = entries.keys().next().value;
+          if (oldest === void 0 || oldest === key) break;
+          remove(oldest);
+        }
+        return existing;
+      }
+      remove(key);
+      entries.set(key, entry);
+      bytes += entry.bytes;
+      peakBytes = Math.max(peakBytes, bytes);
+      while (entries.size > maxEntries || bytes > maxBytes) {
+        const oldest = entries.keys().next().value;
+        if (oldest === void 0 || oldest === key) break;
+        remove(oldest);
+      }
+      return entry;
+    }
+    function clear() {
+      for (const key of [...entries.keys()]) remove(key);
+      bytes = 0;
+    }
+    function dropWhere(predicate) {
+      let dropped = 0;
+      for (const [key, entry] of [...entries.entries()]) {
+        if (predicate(entry, key) === true) {
+          remove(key);
+          dropped += 1;
+        }
+      }
+      return dropped;
+    }
+    return {
+      get,
+      set,
+      delete: remove,
+      clear,
+      dropWhere,
+      stats() {
+        return {
+          entries: entries.size,
+          bytes,
+          peakBytes,
+          maxBytes,
+          hits,
+          misses
+        };
+      }
+    };
+  }
+
+  // src/rail-readiness.js
+  function rectsIntersect(left, right) {
+    return left.right > right.left && left.left < right.right && left.bottom > right.top && left.top < right.bottom;
+  }
+  function classifyRailCards(cards, viewport, margin = 240) {
+    const visible = /* @__PURE__ */ new Set();
+    const preload = /* @__PURE__ */ new Set();
+    const expanded = {
+      left: viewport.left,
+      right: viewport.right,
+      top: viewport.top - margin,
+      bottom: viewport.bottom + margin
+    };
+    for (const card of cards) {
+      const rect = card.rect;
+      if (rect.width <= 0 || rect.height <= 0) continue;
+      if (rectsIntersect(rect, viewport)) {
+        visible.add(card.id);
+      } else if (rectsIntersect(rect, expanded)) {
+        preload.add(card.id);
+      }
+    }
+    return { visible, preload };
+  }
+  function createRailReadiness() {
+    let state = null;
+    function cardFor(id) {
+      let card = state.cards.get(id);
+      if (card === void 0) {
+        card = { ready: false, error: false, kind: null, upgrades: 0 };
+        state.cards.set(id, card);
+      }
+      return card;
+    }
+    function begin(meta) {
+      state = {
+        requestId: meta.requestId,
+        renderVersion: meta.renderVersion,
+        pageIndex: meta.pageIndex,
+        sessionId: meta.sessionId,
+        revision: meta.revision,
+        locked: false,
+        recorded: false,
+        visible: /* @__PURE__ */ new Set(),
+        preload: /* @__PURE__ */ new Set(),
+        cards: /* @__PURE__ */ new Map(),
+        reentries: /* @__PURE__ */ new Set()
+      };
+      return state;
+    }
+    function matches(meta) {
+      return state !== null && state.requestId === meta.requestId && state.renderVersion === meta.renderVersion && state.pageIndex === meta.pageIndex && state.sessionId === meta.sessionId && state.revision === meta.revision;
+    }
+    function isComplete() {
+      if (state === null || state.locked === false || state.visible.size === 0) return false;
+      for (const id of state.visible) {
+        if (state.cards.get(id)?.ready !== true) return false;
+      }
+      return true;
+    }
+    function recordReady(id, kind = "preview") {
+      if (state === null) return { accepted: false };
+      const card = cardFor(id);
+      if (card.ready || card.error) return { accepted: false, duplicate: true };
+      card.ready = true;
+      card.kind = kind;
+      if (state.locked === false) return { accepted: true, locked: false };
+      if (state.visible.has(id)) {
+        return { accepted: true, visible: true, completes: isComplete() };
+      }
+      if (state.preload.has(id)) return { accepted: true, preload: true };
+      return { accepted: true, ignored: true };
+    }
+    function recordError(id) {
+      if (state === null) return { accepted: false };
+      const card = cardFor(id);
+      if (card.error || card.ready) return { accepted: false, duplicate: true };
+      card.error = true;
+      if (state.locked && state.visible.has(id)) {
+        return { accepted: true, visible: true };
+      }
+      return { accepted: true, visible: false };
+    }
+    function recordUpgrade(id) {
+      if (state === null) return { accepted: false, visible: false };
+      const card = cardFor(id);
+      card.upgrades += 1;
+      return {
+        accepted: true,
+        visible: state.locked === true && state.visible.has(id)
+      };
+    }
+    function lock(visibleIds, preloadIds) {
+      if (state === null) return { locked: false };
+      if (state.locked) return { locked: false };
+      state.locked = true;
+      state.visible = new Set(visibleIds);
+      state.preload = new Set(preloadIds);
+      let readyCount = 0;
+      let errorCount = 0;
+      for (const id of state.visible) {
+        const card = state.cards.get(id);
+        if (card?.ready === true) readyCount += 1;
+        if (card?.error === true) errorCount += 1;
+      }
+      let preloadReadyCount = 0;
+      for (const id of state.preload) {
+        if (state.cards.get(id)?.ready === true) preloadReadyCount += 1;
+      }
+      return {
+        locked: true,
+        visibleCount: state.visible.size,
+        preloadCount: state.preload.size,
+        readyCount,
+        errorCount,
+        preloadReadyCount,
+        noCards: state.visible.size === 0,
+        complete: isComplete()
+      };
+    }
+    function markRecorded() {
+      if (state === null || state.recorded || !isComplete()) return false;
+      state.recorded = true;
+      return true;
+    }
+    function isRecorded() {
+      return state?.recorded === true;
+    }
+    function isLocked() {
+      return state?.locked === true;
+    }
+    function isVisibleAtLock(id) {
+      return state?.locked === true && state.visible.has(id);
+    }
+    function recordReentry(id) {
+      if (state === null || state.locked === false) return false;
+      if (state.visible.has(id) || state.reentries.has(id)) return false;
+      state.reentries.add(id);
+      return true;
+    }
+    function snapshot() {
+      if (state === null) return null;
+      let ready = 0;
+      let errors2 = 0;
+      for (const card of state.cards.values()) {
+        if (card.ready) ready += 1;
+        if (card.error) errors2 += 1;
+      }
+      return {
+        locked: state.locked,
+        recorded: state.recorded,
+        visible: state.visible.size,
+        preload: state.preload.size,
+        ready,
+        errors: errors2,
+        complete: isComplete()
+      };
+    }
+    return {
+      begin,
+      matches,
+      recordReady,
+      recordError,
+      recordUpgrade,
+      lock,
+      isComplete,
+      markRecorded,
+      isRecorded,
+      isLocked,
+      isVisibleAtLock,
+      recordReentry,
+      snapshot
+    };
+  }
+
+  // src/outline-task.js
+  function abortError2() {
+    try {
+      return new DOMException("Aborted", "AbortError");
+    } catch {
+      const error3 = new Error("Aborted");
+      error3.name = "AbortError";
+      return error3;
+    }
+  }
+  async function loadOutlineEntries(pdf, resolve, options = {}) {
+    const signal = options.signal;
+    if (signal?.aborted === true) {
+      signal.throwIfAborted?.();
+      throw abortError2();
+    }
+    const raw = await pdf.getOutline();
+    if (signal?.aborted === true) {
+      signal.throwIfAborted?.();
+      throw abortError2();
+    }
+    return await resolve(pdf, raw, options);
+  }
+  async function loadOutlineState(pdf, resolve, options = {}) {
+    try {
+      const entries = await loadOutlineEntries(pdf, resolve, options);
+      return { status: "ready", entries };
+    } catch (error3) {
+      if (options.signal?.aborted === true || error3?.name === "AbortError" || error3?.name === "RenderingCancelledException") {
+        throw error3;
+      }
+      return { status: "error", entries: [] };
+    }
+  }
+
+  // src/zoom-policy.js
+  function clamp2(value, low, high) {
+    return Math.min(high, Math.max(low, value));
+  }
+  function planZoomStep(currentScale, factor) {
+    const scale2 = clamp2(currentScale * factor, 0.35, 4);
+    return {
+      scale: scale2,
+      changed: Math.abs(scale2 - currentScale) >= 1e-4
+    };
+  }
+  function planFitView(currentScale, fitScale, zoomMode) {
+    if (zoomMode === "fit") {
+      return { changed: false, setFitMode: false };
+    }
+    if (Math.abs(fitScale - currentScale) < 1e-4) {
+      return { changed: false, setFitMode: true };
+    }
+    return { changed: true, setFitMode: true };
+  }
+
+  // src/text-layer-state.js
+  function createTextLayerTracker() {
+    let activeTicket = null;
+    let marker = null;
+    function beginPaint(binding, renderVersion) {
+      marker = null;
+      const ticket = {
+        binding: binding ?? null,
+        renderVersion,
+        failed: false,
+        complete({ pageIndex, sessionId, revision, mode }) {
+          if (activeTicket !== ticket || ticket.failed) return false;
+          if (ticket.binding === null) return false;
+          if (ticket.binding.renderVersion !== ticket.renderVersion) return false;
+          marker = {
+            binding: ticket.binding,
+            renderVersion: ticket.renderVersion,
+            pageIndex,
+            sessionId,
+            revision,
+            mode: mode === "empty" ? "empty" : "text"
+          };
+          return true;
+        },
+        fail() {
+          if (activeTicket !== ticket || ticket.binding === null) return false;
+          ticket.failed = true;
+          return true;
+        }
+      };
+      activeTicket = ticket;
+      return ticket;
+    }
+    function read(binding, query) {
+      if (marker === null || activeTicket === null) return null;
+      if (binding === null || binding === void 0) return null;
+      if (marker.binding !== binding || marker.renderVersion !== binding.renderVersion) {
+        return null;
+      }
+      if (activeTicket.binding !== binding || activeTicket.renderVersion !== binding.renderVersion) {
+        return null;
+      }
+      if (marker.pageIndex !== query.pageIndex) return null;
+      if (marker.sessionId !== query.sessionId) return null;
+      if (marker.revision !== query.revision) return null;
+      return marker;
+    }
+    function isCurrentMarker(candidate) {
+      return candidate !== null && candidate !== void 0 && marker === candidate;
+    }
+    return {
+      beginPaint,
+      read,
+      isCurrentMarker,
+      get current() {
+        return marker;
+      }
+    };
+  }
+
+  // src/preview.js
+  var PREVIEW_SUFFICIENT_RATIO = 0.985;
+  function clamp3(value, low, high) {
+    return Math.min(high, Math.max(low, value));
+  }
+  function regionCropBox(block2) {
+    if (block2 === null || block2 === void 0) return null;
+    if (block2.type === "equation") return block2.imageBbox ?? block2.bbox ?? null;
+    return block2.bbox ?? block2.imageBbox ?? null;
+  }
+  function regionSourcePixels(bbox, pageWidth, pageHeight, sourceWidth, sourceHeight) {
+    if (!Array.isArray(bbox) || bbox.length !== 4 || !(pageWidth > 0) || !(pageHeight > 0) || !(sourceWidth > 0) || !(sourceHeight > 0)) {
+      return null;
+    }
+    const bitmapWidth = Math.max(1, Math.floor(sourceWidth));
+    const bitmapHeight = Math.max(1, Math.floor(sourceHeight));
+    const x0 = clamp3(Math.floor(bbox[0] / pageWidth * bitmapWidth), 0, bitmapWidth);
+    const y0 = clamp3(Math.floor(bbox[1] / pageHeight * bitmapHeight), 0, bitmapHeight);
+    const x1 = clamp3(
+      Math.ceil(bbox[2] / pageWidth * bitmapWidth - 1e-6),
+      0,
+      bitmapWidth
+    );
+    const y1 = clamp3(
+      Math.ceil(bbox[3] / pageHeight * bitmapHeight - 1e-6),
+      0,
+      bitmapHeight
+    );
+    return {
+      sx: x0,
+      sy: y0,
+      sw: Math.max(0, x1 - x0),
+      sh: Math.max(0, y1 - y0),
+      empty: x1 <= x0 || y1 <= y0
+    };
+  }
+  function previewMetrics(bbox, displayWidth, options = {}) {
+    return cropMetrics(bbox, {
+      displayWidth,
+      devicePixelRatio: options.devicePixelRatio ?? 1,
+      maxPixels: options.maxPixels ?? 32e5,
+      maxScale: options.maxScale ?? 5
+    });
+  }
+  function sourceIsSufficient(region, metrics) {
+    if (region === null || region === void 0 || region.empty) return false;
+    if (metrics === null || metrics === void 0) return false;
+    return region.sw >= metrics.pixelWidth * PREVIEW_SUFFICIENT_RATIO && region.sh >= metrics.pixelHeight * PREVIEW_SUFFICIENT_RATIO;
+  }
+  function whiteFill(context, width, height) {
+    context.fillStyle = "#ffffff";
+    context.fillRect(0, 0, width, height);
+  }
+  function drawRegionFromSource({
+    canvas,
+    sourceCanvas,
+    expected,
+    bbox,
+    pageWidth,
+    pageHeight,
+    metrics
+  }) {
+    if (canvas === null || canvas === void 0 || sourceCanvas === null || sourceCanvas === void 0) {
+      return { ok: false, reason: "no-canvas" };
+    }
+    if (!canvasSourceMatches(readCanvasSource(sourceCanvas), expected)) {
+      return { ok: false, reason: "stale-source" };
+    }
+    const sourceWidth = Number(sourceCanvas.width);
+    const sourceHeight = Number(sourceCanvas.height);
+    const region = regionSourcePixels(bbox, pageWidth, pageHeight, sourceWidth, sourceHeight);
+    if (region === null || region.empty) return { ok: false, reason: "empty-region" };
+    const context = canvas.getContext("2d", { alpha: false });
+    if (context === null || typeof context.drawImage !== "function") {
+      return { ok: false, reason: "no-context" };
+    }
+    canvas.width = metrics.pixelWidth;
+    canvas.height = metrics.pixelHeight;
+    if (typeof context.setTransform === "function") context.setTransform(1, 0, 0, 1, 0, 0);
+    whiteFill(context, metrics.pixelWidth, metrics.pixelHeight);
+    context.imageSmoothingEnabled = true;
+    if ("imageSmoothingQuality" in context) context.imageSmoothingQuality = "high";
+    if (!canvasSourceMatches(readCanvasSource(sourceCanvas), expected)) {
+      return { ok: false, reason: "stale-source" };
+    }
+    try {
+      context.drawImage(
+        sourceCanvas,
+        region.sx,
+        region.sy,
+        region.sw,
+        region.sh,
+        0,
+        0,
+        metrics.pixelWidth,
+        metrics.pixelHeight
+      );
+    } catch {
+      return { ok: false, reason: "source-unreadable" };
+    }
+    return {
+      ok: true,
+      region,
+      sufficient: sourceIsSufficient(region, metrics),
+      pixelWidth: metrics.pixelWidth,
+      pixelHeight: metrics.pixelHeight,
+      width: metrics.displayWidth,
+      height: metrics.displayHeight,
+      renderScale: metrics.renderScale
+    };
+  }
+  function drawPreparedImage(canvas, image2, pixelWidth, pixelHeight) {
+    if (canvas === null || canvas === void 0 || image2 === null || image2 === void 0) {
+      return false;
+    }
+    const context = canvas.getContext("2d", { alpha: false });
+    if (context === null) return false;
+    canvas.width = Math.max(1, Math.round(pixelWidth));
+    canvas.height = Math.max(1, Math.round(pixelHeight));
+    if (typeof context.setTransform === "function") context.setTransform(1, 0, 0, 1, 0, 0);
+    whiteFill(context, canvas.width, canvas.height);
+    context.drawImage(image2, 0, 0, canvas.width, canvas.height);
+    return true;
+  }
+  function copyPreviewCanvas(canvas, pixelWidth = canvas?.width, pixelHeight = canvas?.height) {
+    if (canvas === null || canvas === void 0) return null;
+    const copy = document.createElement("canvas");
+    copy.width = Math.max(1, Math.round(pixelWidth ?? 1));
+    copy.height = Math.max(1, Math.round(pixelHeight ?? 1));
+    const context = copy.getContext("2d", { alpha: false });
+    if (context === null) return null;
+    context.drawImage(canvas, 0, 0, copy.width, copy.height);
+    return copy;
+  }
+  function releasePreviewCanvas(canvas) {
+    if (canvas === null || canvas === void 0) return;
+    try {
+      canvas.width = 0;
+      canvas.height = 0;
+    } catch {
+    }
   }
 
   // src/references.js
@@ -23778,12 +24923,16 @@ var PdfMathReaderPlugin = (() => {
     }));
     return [...left, ...right];
   }
-  async function pageLinesFor(pdf, library, pageIndex, signal) {
-    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+  function abortError3() {
+    return new DOMException("Aborted", "AbortError");
+  }
+  async function pageLinesFor(pdf, library, pageIndex, signal, options = {}) {
+    if (signal?.aborted) throw abortError3();
     const page = await pdf.getPage(pageIndex + 1);
+    if (signal?.aborted) throw abortError3();
     const viewport = page.getViewport({ scale: 1 });
-    const textContent = await page.getTextContent({ includeMarkedContent: false });
-    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    const textContent = typeof options.readPageText === "function" ? await options.readPageText(pageIndex, page, signal) : await page.getTextContent({ includeMarkedContent: false });
+    if (signal?.aborted) throw abortError3();
     const lines = pageLines(buildAtoms(library, textContent, viewport), viewport.width);
     return {
       pageIndex,
@@ -23794,6 +24943,34 @@ var PdfMathReaderPlugin = (() => {
         lines: [line]
       }))
     };
+  }
+  function createPageLineReader(pdf, library, options) {
+    const cache = /* @__PURE__ */ new Map();
+    const readLines = function readLines2(pageIndex, signal) {
+      if (signal?.aborted) return Promise.reject(abortError3());
+      const cached = cache.get(pageIndex);
+      if (cached !== void 0) return cached;
+      const promise = Promise.resolve().then(() => {
+        if (typeof options.readPageLines === "function") {
+          return options.readPageLines(pageIndex, signal);
+        }
+        return pageLinesFor(pdf, library, pageIndex, signal, options);
+      });
+      cache.set(pageIndex, promise);
+      promise.catch(() => {
+        if (cache.get(pageIndex) === promise) cache.delete(pageIndex);
+      });
+      return promise;
+    };
+    readLines.hasCached = (pageIndex) => cache.has(pageIndex);
+    return readLines;
+  }
+  async function waitForPage(beforePage, pageIndex, signal) {
+    if (signal?.aborted) return false;
+    if (typeof beforePage === "function") {
+      await beforePage(pageIndex, signal);
+    }
+    return signal?.aborted !== true;
   }
   function pushEntry(entries, current) {
     const text3 = normalize2(current.text);
@@ -23934,11 +25111,13 @@ var PdfMathReaderPlugin = (() => {
     if (current !== null) pushEntry(entries, current);
     return entries;
   }
-  async function readFollowingPages(pdf, library, start, end, signal, style = "numbered") {
+  async function readFollowingPages(readLines, start, end, signal, style, beforePage) {
     const pages = [];
     for (let pageIndex = start; pageIndex <= end; pageIndex += 1) {
-      if (signal?.aborted) break;
-      const model = await pageLinesFor(pdf, library, pageIndex, signal);
+      if (!readLines.hasCached?.(pageIndex) && !await waitForPage(beforePage, pageIndex, signal)) {
+        break;
+      }
+      const model = await readLines(pageIndex, signal);
       const first = model.paragraphs.find(
         (paragraph2) => normalize2(paragraph2.text) !== "" && !PAGE_NUMBER.test(normalize2(paragraph2.text))
       );
@@ -23966,10 +25145,12 @@ var PdfMathReaderPlugin = (() => {
     const numPages = Number.isInteger(pdf.numPages) ? pdf.numPages : 0;
     if (numPages === 0) return null;
     const scanned = referenceScanPages(numPages, outline);
+    const beforePage = options.beforePage;
+    const readLines = createPageLineReader(pdf, library, options);
     const candidates = [];
     for (const pageIndex of scanned) {
-      if (signal?.aborted) return null;
-      const model = await pageLinesFor(pdf, library, pageIndex, signal);
+      if (!await waitForPage(beforePage, pageIndex, signal)) return null;
+      const model = await readLines(pageIndex, signal);
       for (let index = 0; index < model.paragraphs.length; index += 1) {
         const heading2 = referenceHeading(model.paragraphs[index].text);
         if (heading2 !== null) candidates.push({ pageIndex, index, heading: heading2, model });
@@ -23982,12 +25163,12 @@ var PdfMathReaderPlugin = (() => {
       if (signal?.aborted) return null;
       const style = detectReferenceStyle(candidate.model.paragraphs, candidate.index);
       const following = await readFollowingPages(
-        pdf,
-        library,
+        readLines,
         candidate.pageIndex + 1,
         Math.min(numPages - 1, candidate.pageIndex + MAX_SCAN_PAGES),
         signal,
-        style
+        style,
+        beforePage
       );
       const entries = parseReferenceEntries(
         [candidate.model, ...following],
@@ -24467,6 +25648,8 @@ var PdfMathReaderPlugin = (() => {
     "rail.referencesShort": "\u53C2\u8003",
     "rail.referenceCount": "{count} \u7BC7\u53C2\u8003\u6587\u732E",
     "rail.noOutline": "\u6B64 PDF \u6CA1\u6709\u53EF\u7528\u7684\u76EE\u5F55\u3002",
+    "rail.loadingOutline": "\u6B63\u5728\u52A0\u8F7D\u76EE\u5F55\u2026",
+    "rail.outlineFailed": "\u76EE\u5F55\u52A0\u8F7D\u5931\u8D25\uFF0C\u4ECD\u53EF\u7EE7\u7EED\u9605\u8BFB\u539F\u6587\u3002",
     "rail.page": "\u7B2C {page} \u9875",
     "search.open": "\u641C\u7D22\u6587\u6863",
     "search.placeholder": "\u641C\u7D22\u5173\u952E\u8BCD\u2026",
@@ -24651,7 +25834,16 @@ var PdfMathReaderPlugin = (() => {
     "status.model": "{provider} \xB7 {model}",
     "status.page": "{page} / {total}",
     "status.zoom": "{percent}%",
-    "status.shortcuts": "\u2190/\u2192 \u7FFB\u9875 \xB7 \u2191/\u2193 \u6EDA\u52A8 \xB7 T \u7FFB\u8BD1\u672C\u9875",
+    "settings.pageTurn": "PDF \u7FFB\u9875",
+    "settings.wheelPageTurn": "\u6EDA\u8F6E\u7FFB\u9875\uFF08\u6EDA\u5230\u9875\u9996\u6216\u9875\u5C3E\u540E\u7EE7\u7EED\u6EDA\u52A8\uFF09",
+    "settings.keyboardPageTurn": "\u5FEB\u6377\u952E\u7FFB\u9875\uFF08\u2190 / \u2192 \u6216 A / D\uFF09",
+    "settings.edgePageTurn": "\u9F20\u6807\u60AC\u505C\u5728\u9875\u9762\u4E24\u4FA7\u65F6\u663E\u793A\u7FFB\u9875\u6309\u94AE",
+    "status.pageKeys": "\u2190/\u2192 \u7FFB\u9875 \xB7 ",
+    "status.shortcuts": "\u2191/\u2193 \u6EDA\u52A8 \xB7 {key} \u7FFB\u8BD1\u672C\u9875",
+    "settings.translationKey": "\u7FFB\u8BD1 / \u91CD\u65B0\u7FFB\u8BD1\u672C\u9875\u5FEB\u6377\u952E",
+    "settings.resetKey": "\u6062\u590D\u9ED8\u8BA4\uFF08T\uFF09",
+    "settings.keyHint": "\u70B9\u51FB\u5DE6\u4FA7\u6309\u952E\u6846\u540E\u6309\u4E00\u4E2A\u952E\u3002\u7528\u65B9\u5411\u952E\u7FFB\u9875\u65F6\uFF0C\u53EF\u8BD5\u8BD5 End\u3001/ \u6216\u5C0F\u952E\u76D8 0\u3002",
+    "settings.invalidKey": "\u8BE5\u952E\u4E0D\u53EF\u7528\u3002\u8BF7\u5355\u72EC\u6309\u5B57\u6BCD\uFF08A\u3001D \u9664\u5916\uFF09\u3001\u6570\u5B57\u3001\u6807\u70B9\u6216 End \u7B49\u5BFC\u822A\u952E\u3002",
     "settings.title": "\u9605\u8BFB\u4E0E\u7FFB\u8BD1\u8BBE\u7F6E",
     "settings.target": "\u76EE\u6807\u8BED\u8A00",
     "settings.glossary": "\u672F\u8BED\u8868",
@@ -24753,6 +25945,8 @@ var PdfMathReaderPlugin = (() => {
     "rail.referencesShort": "Refs",
     "rail.referenceCount": "{count} references",
     "rail.noOutline": "This PDF has no outline.",
+    "rail.loadingOutline": "Loading contents\u2026",
+    "rail.outlineFailed": "Could not load the outline. The PDF is still readable.",
     "rail.page": "Page {page}",
     "search.open": "Search document",
     "search.placeholder": "Search keywords\u2026",
@@ -24937,7 +26131,16 @@ var PdfMathReaderPlugin = (() => {
     "status.model": "{provider} \xB7 {model}",
     "status.page": "{page} / {total}",
     "status.zoom": "{percent}%",
-    "status.shortcuts": "\u2190/\u2192 pages \xB7 \u2191/\u2193 scroll \xB7 T translate page",
+    "settings.pageTurn": "PDF page navigation",
+    "settings.wheelPageTurn": "Turn pages when scrolling past the top or bottom",
+    "settings.keyboardPageTurn": "Turn pages with \u2190 / \u2192 or A / D",
+    "settings.edgePageTurn": "Show page buttons on hover at the sides",
+    "status.pageKeys": "\u2190/\u2192 pages \xB7 ",
+    "status.shortcuts": "\u2191/\u2193 scroll \xB7 {key} translate page",
+    "settings.translationKey": "Translate / retranslate page shortcut",
+    "settings.resetKey": "Reset to T",
+    "settings.keyHint": "Click the key field and press one key. Try End, / or numpad 0 near the arrows.",
+    "settings.invalidKey": "Unavailable. Use a single letter (except A or D), digit, punctuation mark or a navigation key such as End.",
     "settings.title": "Reading and translation settings",
     "settings.target": "Target language",
     "settings.glossary": "Glossary",
@@ -25361,6 +26564,7 @@ var PdfMathReaderPlugin = (() => {
 
 .pmr-viewer {
   position: relative;
+  container-type: size;
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
@@ -25369,12 +26573,54 @@ var PdfMathReaderPlugin = (() => {
   overflow: hidden;
   background: var(--dsw-alias-bg-layer-2);
 }
+/* Keep the controls inside the scroller so wheel events still reach the PDF. */
+.pmr-page-turns {
+  position: sticky;
+  z-index: 5;
+  left: 18px;
+  width: 100%;
+  height: 0;
+  margin-inline: auto;
+  pointer-events: none;
+  container-type: inline-size;
+}
+.pmr-page-turns .pmr-page-turn {
+  position: absolute;
+  top: 0;
+  transform: translateY(-50%);
+  display: grid;
+  place-items: center;
+  width: clamp(28px, 7cqw, 88px);
+  height: clamp(88px, 30cqh, 340px);
+  padding: 0;
+  border: 1px solid rgba(30,41,59,.12);
+  border-radius: 14px;
+  background: rgba(30,41,59,.08);
+  color: #475569;
+  pointer-events: auto;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity .15s ease;
+}
+.pmr-page-turn svg { width: 100%; height: auto; }
+.pmr-page-prev { left: 1%; }
+.pmr-page-next { right: 1%; }
+.pmr-page-turn:active { background: rgba(30,41,59,.16); }
+.pmr-page-turn:hover, .pmr-page-turn:focus-visible { opacity: 1; }
+@media (hover: none) {
+  .pmr-page-turns .pmr-page-turn { opacity: .8; }
+}
 .pmr-viewer-scroll { flex: 1 1 auto; overflow: auto; padding: 22px 18px 34px; min-height: 0; }
 .pmr-stage { display: flex; justify-content: center; align-items: flex-start; min-width: min-content; }
 .pmr-page {
   position: relative;
   flex: 0 0 auto;
   background: #fff;
+  /* PDFs are always white paper; selection marks must not follow the host
+     theme's brand color (R6). */
+  --pmr-pdf-selection-stroke: #111827;
+  --pmr-pdf-selection-fill: rgba(15, 23, 42, .10);
+  --pmr-pdf-selection-halo: rgba(255, 255, 255, .85);
   box-shadow: 0 1px 2px rgba(0,0,0,.18), 0 12px 34px rgba(0,0,0,.16);
   border-radius: 1px;
   overflow: hidden;
@@ -26072,13 +27318,14 @@ var PdfMathReaderPlugin = (() => {
   z-index: 5;
   cursor: crosshair;
   touch-action: none;
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 5%, transparent);
+  background: rgba(15, 23, 42, .04);
 }
 .pmr-eq-box {
   position: absolute;
-  border: 1.5px dashed var(--dsw-alias-brand-primary);
+  border: 1.5px dashed var(--pmr-pdf-selection-stroke, #111827);
   border-radius: 2px;
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 14%, transparent);
+  background: var(--pmr-pdf-selection-fill, rgba(15, 23, 42, .10));
+  box-shadow: 0 0 0 1px var(--pmr-pdf-selection-halo, rgba(255, 255, 255, .85));
   pointer-events: none;
 }
 .pmr-fig-editor {
@@ -26089,10 +27336,12 @@ var PdfMathReaderPlugin = (() => {
 }
 .pmr-fig-editor-box {
   position: absolute;
-  border: 1.5px solid var(--dsw-alias-brand-primary);
+  border: 1.5px solid var(--pmr-pdf-selection-stroke, #111827);
   border-radius: 2px;
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 10%, transparent);
-  box-shadow: 0 0 0 9999px rgba(15, 23, 42, .22);
+  background: var(--pmr-pdf-selection-fill, rgba(15, 23, 42, .10));
+  box-shadow:
+    0 0 0 1px var(--pmr-pdf-selection-halo, rgba(255, 255, 255, .85)),
+    0 0 0 9999px rgba(15, 23, 42, .22);
   cursor: move;
   touch-action: none;
   pointer-events: auto;
@@ -26102,9 +27351,10 @@ var PdfMathReaderPlugin = (() => {
   width: 10px;
   height: 10px;
   margin: -5px 0 0 -5px;
-  border: 1.5px solid var(--dsw-alias-brand-primary);
+  border: 1.5px solid var(--pmr-pdf-selection-stroke, #111827);
   border-radius: 2px;
   background: #fff;
+  box-shadow: 0 0 0 1px var(--pmr-pdf-selection-halo, rgba(255, 255, 255, .85));
   pointer-events: auto;
   touch-action: none;
 }
@@ -26348,6 +27598,8 @@ var PdfMathReaderPlugin = (() => {
   box-shadow: 0 18px 50px rgba(0,0,0,.22);
 }
 .pmr-settings h2 { margin: 0 0 12px; font-size: 13px; font-weight: 650; }
+.pmr-turn-option { display: flex; align-items: center; gap: 7px; padding: 4px 0; cursor: pointer; font-size: 12px; }
+.pmr-turn-option input { margin: 0; cursor: pointer; }
 .pmr-field { margin-bottom: 12px; }
 .pmr-label { display: block; margin-bottom: 5px; font-size: 11px; font-weight: 600; color: var(--dsw-alias-label-secondary); }
 .pmr-textarea {
@@ -46370,6 +47622,29 @@ var PdfMathReaderPlugin = (() => {
   var NOTES_KEY = "pdf-math-reader.notes.v1";
   var EQUATIONS_KEY = "pdf-math-reader.equations.v1";
   var PANEL_ID = "pdf-math-reader";
+  if (false) {
+    window.__PDF_MATH_READER_PERF__ = {
+      summary: () => perfSummary(),
+      events: () => perfLog(),
+      reset: () => {
+        resetPerf();
+        startPerfObserver();
+      },
+      enabled: () => perfEnabled(),
+      selfTest: () => {
+        const session = startPerfSession();
+        const request = beginPerfRequest("self-test", { page: 0 });
+        markPerfStage(request, "visible", {
+          page: 0,
+          pixelWidth: 1,
+          pixelHeight: 1,
+          reason: "self-test"
+        });
+        finishPerfRequest(request, "completed", { page: 0 });
+        return { session, summary: perfSummary(), events: perfLog() };
+      }
+    };
+  }
   var EMPTY_OVERRIDES = { added: [], removed: [], figures: [], manualFigures: [] };
   var EMPTY_SEARCH = {
     status: "idle",
@@ -46399,7 +47674,7 @@ var PdfMathReaderPlugin = (() => {
     { id: "it", label: "Italiano" },
     { id: "pt", label: "Portugu\xEAs" }
   ];
-  function clamp2(value, min, max) {
+  function clamp4(value, min, max) {
     return Math.min(max, Math.max(min, value));
   }
   function isAbort(error3) {
@@ -46407,8 +47682,8 @@ var PdfMathReaderPlugin = (() => {
   }
   function pageDisplayScale(baseWidth, viewerWidth, zoomMode, zoom) {
     if (!(baseWidth > 0)) return 1;
-    if (zoomMode === "fit") return clamp2(Math.max(260, viewerWidth - 56) / baseWidth, 0.4, 3);
-    return clamp2(zoom, 0.35, 4);
+    if (zoomMode === "fit") return clamp4(Math.max(260, viewerWidth - 56) / baseWidth, 0.4, 3);
+    return clamp4(zoom, 0.35, 4);
   }
   function modelBaseSize(model) {
     const width = Number.isFinite(model?.pageWidth) ? model.pageWidth : model?.viewport?.width;
@@ -46426,15 +47701,99 @@ var PdfMathReaderPlugin = (() => {
     const id = window.setTimeout(() => callback({ didTimeout: true, timeRemaining: () => 0 }), 250);
     return () => window.clearTimeout(id);
   }
-  async function pageTextContent(meta, pageIndex, page) {
-    const cached = readText(meta, pageIndex);
+  function abortDomError() {
+    return new DOMException("Aborted", "AbortError");
+  }
+  function waitForIdleSlot(signal, isBusy) {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted === true) {
+        reject(abortDomError());
+        return;
+      }
+      let settled = false;
+      let cancelIdle = null;
+      let timer = null;
+      const cleanup = () => {
+        if (cancelIdle !== null) {
+          cancelIdle();
+          cancelIdle = null;
+        }
+        if (timer !== null) {
+          window.clearTimeout(timer);
+          timer = null;
+        }
+        signal?.removeEventListener?.("abort", onAbort);
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(abortDomError());
+      };
+      const schedule = () => {
+        if (settled) return;
+        if (signal?.aborted === true) {
+          onAbort();
+          return;
+        }
+        if (isBusy()) {
+          timer = window.setTimeout(schedule, 120);
+          return;
+        }
+        cancelIdle = scheduleIdle(() => {
+          cancelIdle = null;
+          if (settled) return;
+          if (signal?.aborted === true) {
+            onAbort();
+            return;
+          }
+          if (isBusy()) {
+            schedule();
+            return;
+          }
+          settled = true;
+          cleanup();
+          resolve();
+        }, 1500);
+      };
+      signal?.addEventListener?.("abort", onAbort, { once: true });
+      schedule();
+    });
+  }
+  function afterNextPaint(callback) {
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      let cancelled = false;
+      let frame = 0;
+      const second = () => {
+        if (cancelled) return;
+        frame = window.requestAnimationFrame(() => {
+          if (!cancelled) callback();
+        });
+      };
+      const first = window.requestAnimationFrame(second);
+      return () => {
+        cancelled = true;
+        window.cancelAnimationFrame(first);
+        window.cancelAnimationFrame(frame);
+      };
+    }
+    const timer = window.setTimeout(callback, 16);
+    return () => window.clearTimeout(timer);
+  }
+  async function pageTextContent(meta, pageIndex, page, options = {}) {
+    const perfEpoch = perfSessionId();
+    const useCache = options.cache !== false;
+    const cached = useCache ? readText(meta, pageIndex) : peekText(meta, pageIndex);
     if (cached !== void 0) return cached;
     const textContent = await shareTextTask(
       meta,
       pageIndex,
-      () => page.getTextContent({ includeMarkedContent: false })
+      () => {
+        recordPerfCountFor(perfEpoch, "text:read", 1);
+        return page.getTextContent({ includeMarkedContent: false });
+      }
     );
-    return writeText(meta, pageIndex, textContent);
+    return useCache ? writeText(meta, pageIndex, textContent) : textContent;
   }
   async function pageFigureRegions(meta, pageIndex, page, library, baseViewport) {
     const cached = readFigures(meta, pageIndex);
@@ -46493,6 +47852,10 @@ var PdfMathReaderPlugin = (() => {
       translationWidth: 390,
       viewMode: "bilingual",
       readingFontSize: 16,
+      wheelPageTurn: true,
+      keyboardPageTurn: true,
+      edgePageTurn: true,
+      translationKey: DEFAULT_TRANSLATION_KEY,
       translationSelection: null,
       chatSelection: null,
       chatMaxTokens: 8192
@@ -46513,6 +47876,10 @@ var PdfMathReaderPlugin = (() => {
         translationWidth: width(parsed?.translationWidth, 300, 640, fallback.translationWidth),
         viewMode: ["bilingual", "translation", "source"].includes(parsed?.viewMode) ? parsed.viewMode : fallback.viewMode,
         readingFontSize: width(parsed?.readingFontSize, 13, 22, fallback.readingFontSize),
+        wheelPageTurn: parsed?.wheelPageTurn !== false,
+        keyboardPageTurn: parsed?.keyboardPageTurn !== false,
+        edgePageTurn: parsed?.edgePageTurn !== false,
+        translationKey: normalizeTranslationKey(parsed?.translationKey) ?? DEFAULT_TRANSLATION_KEY,
         translationSelection: normalizeModelSelection(parsed?.translationSelection),
         chatSelection: normalizeModelSelection(parsed?.chatSelection),
         chatMaxTokens: normalizeChatTokens(parsed?.chatMaxTokens)
@@ -46766,12 +48133,63 @@ var PdfMathReaderPlugin = (() => {
     ] }) });
   }
   function SettingsPanel({ tt, settings, onChange, onClose, onClearCache, onClearPositions, health }) {
+    const [invalidKey, setInvalidKey] = (0, import_react2.useState)(false);
+    const recordKey = (event) => {
+      if (event.key === "Tab" || event.key === "Escape") return;
+      event.stopPropagation();
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      event.preventDefault();
+      if (event.repeat || event.isComposing) return;
+      const translationKey = translationKeyFromEvent(event);
+      setInvalidKey(translationKey === null);
+      if (translationKey !== null) onChange({ translationKey });
+    };
     const [draft, setDraft] = (0, import_react2.useState)(settings.glossaryText);
     (0, import_react2.useEffect)(() => setDraft(settings.glossaryText), [settings.glossaryText]);
     const commitGlossary = () => onChange({ glossaryText: draft });
     const modelText = health?.status === "ready" || health?.status === "unavailable" ? `${health.provider ?? "\u2014"} \xB7 ${health.model ?? "\u2014"}` : tt("status.loading");
     return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "pmr-settings", role: "dialog", "aria-label": tt("settings.title"), children: [
       /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h2", { children: tt("settings.title") }),
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "pmr-field", role: "group", "aria-labelledby": "pmr-page-turn", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-label", id: "pmr-page-turn", children: tt("settings.pageTurn") }),
+        ["wheelPageTurn", "keyboardPageTurn", "edgePageTurn"].map((key) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "pmr-turn-option", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+            "input",
+            {
+              type: "checkbox",
+              checked: settings[key],
+              onChange: (event) => onChange({ [key]: event.target.checked })
+            }
+          ),
+          tt("settings." + key)
+        ] }, key))
+      ] }),
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "pmr-field", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("label", { className: "pmr-label", htmlFor: "pmr-translation-key", children: tt("settings.translationKey") }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+          "input",
+          {
+            className: "pmr-input",
+            id: "pmr-translation-key",
+            style: { width: 90, marginRight: 8 },
+            value: settings.translationKey,
+            readOnly: true,
+            "aria-describedby": "pmr-key-hint",
+            onKeyDown: recordKey,
+            onBlur: () => setInvalidKey(false)
+          }
+        ),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+          "button",
+          {
+            type: "button",
+            className: "pmr-btn pmr-btn-ghost",
+            onClick: () => onChange({ translationKey: DEFAULT_TRANSLATION_KEY }),
+            children: tt("settings.resetKey")
+          }
+        ),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-help", id: "pmr-key-hint", "aria-live": "polite", children: tt(invalidKey ? "settings.invalidKey" : "settings.keyHint") })
+      ] }),
       /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "pmr-field", children: [
         /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("label", { className: "pmr-label", htmlFor: "pmr-target", children: tt("settings.target") }),
         /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
@@ -47544,37 +48962,304 @@ var PdfMathReaderPlugin = (() => {
       }
     );
   }
-  function useCropImage({ pdf, pageIndex, cache, cacheKey, cropBbox, displayWidth, cacheVersion }) {
-    const [image2, setImage] = (0, import_react2.useState)({ status: "loading" });
-    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+  function useViewportPresence(ref, enabled = true) {
+    const [presence, setPresence] = (0, import_react2.useState)(() => ({
+      near: typeof IntersectionObserver !== "function",
+      visible: typeof IntersectionObserver !== "function"
+    }));
     (0, import_react2.useEffect)(() => {
-      let cancelled = false;
-      let promise = cache.current.get(cacheKey);
-      if (promise === void 0) {
-        promise = (async () => {
-          const page = await pdf.getPage(pageIndex + 1);
-          return await renderEquationCrop(page, cropBbox, {
-            displayWidth,
-            devicePixelRatio: dpr,
-            maxPixels: 32e5,
-            maxScale: 5
-          });
-        })();
-        cache.current.set(cacheKey, promise);
-        promise.catch(() => cache.current.delete(cacheKey));
+      const element = ref.current;
+      if (enabled !== true || element === null || element === void 0) {
+        setPresence(
+          (previous) => previous.near === false && previous.visible === false ? previous : { near: false, visible: false }
+        );
+        return void 0;
       }
-      setImage({ status: "loading" });
-      promise.then((result) => {
-        if (!cancelled) setImage({ status: "ready", ...result });
-      }).catch((error3) => {
-        if (!cancelled && !isAbort(error3)) {
-          setImage({ status: "error", message: error3?.message ?? String(error3) });
-        }
-      });
-      return () => {
-        cancelled = true;
+      if (typeof IntersectionObserver !== "function") {
+        setPresence(
+          (previous) => previous.near === true && previous.visible === true ? previous : { near: true, visible: true }
+        );
+        return void 0;
+      }
+      let near = false;
+      let visible = false;
+      const publish = () => {
+        setPresence(
+          (previous) => previous.near === near && previous.visible === visible ? previous : { near, visible }
+        );
       };
-    }, [cache, cacheKey, cropBbox, displayWidth, dpr, pageIndex, pdf, cacheVersion]);
+      const actualObserver = new IntersectionObserver((entries) => {
+        visible = entries.some((entry) => entry.isIntersecting);
+        publish();
+      });
+      const nearObserver = new IntersectionObserver(
+        (entries) => {
+          near = entries.some((entry) => entry.isIntersecting);
+          publish();
+        },
+        { rootMargin: "240px 0px" }
+      );
+      actualObserver.observe(element);
+      nearObserver.observe(element);
+      return () => {
+        actualObserver.disconnect();
+        nearObserver.disconnect();
+      };
+    }, [enabled, ref]);
+    return presence;
+  }
+  function useRegionPreview({
+    pdf,
+    pageIndex,
+    documentId,
+    sessionId,
+    revision,
+    pageWidth,
+    pageHeight,
+    previewCache,
+    previewTasks,
+    cacheKey,
+    cropBbox,
+    displayWidth,
+    canvasRef,
+    sourceCanvasRef,
+    sourceToken,
+    visible,
+    onReady,
+    onUpgrade,
+    onError
+  }) {
+    const [image2, setImage] = (0, import_react2.useState)({ status: "loading" });
+    const lastKeyRef = (0, import_react2.useRef)(null);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    const metrics = (0, import_react2.useMemo)(
+      () => previewMetrics(cropBbox, displayWidth, {
+        devicePixelRatio: dpr,
+        maxPixels: 32e5,
+        maxScale: 5
+      }),
+      [cropBbox, displayWidth, dpr]
+    );
+    const readyRef = (0, import_react2.useRef)(onReady);
+    readyRef.current = onReady;
+    const upgradeRef = (0, import_react2.useRef)(onUpgrade);
+    upgradeRef.current = onUpgrade;
+    const errorRef = (0, import_react2.useRef)(onError);
+    errorRef.current = onError;
+    const expected = (0, import_react2.useMemo)(
+      () => ({ documentId, sessionId, pageIndex, revision, pageWidth, pageHeight }),
+      [documentId, sessionId, pageIndex, revision, pageWidth, pageHeight]
+    );
+    (0, import_react2.useEffect)(() => {
+      if (visible !== true || previewCache === null || previewTasks === null) return void 0;
+      if (lastKeyRef.current !== cacheKey) {
+        lastKeyRef.current = cacheKey;
+        setImage({ status: "loading" });
+      }
+      const controller = new AbortController();
+      const perfEpoch = perfSessionId();
+      let disposed = false;
+      let timer = null;
+      const target = canvasRef.current;
+      const cached = previewCache.get(cacheKey);
+      if (cached !== void 0 && cached.sessionId === sessionId && cached.pageIndex === pageIndex && cached.revision === revision && cached.canvas !== void 0) {
+        if (drawPreparedImage(target, cached.canvas, cached.pixelWidth, cached.pixelHeight)) {
+          setImage({
+            status: "ready",
+            canvas: cached.canvas,
+            width: cached.width,
+            height: cached.height,
+            pixelWidth: cached.pixelWidth,
+            pixelHeight: cached.pixelHeight,
+            sourceKind: "cache"
+          });
+          recordPerfCountFor(perfEpoch, "preview:cache", 1);
+          readyRef.current?.("cache");
+          return () => {
+            disposed = true;
+            controller.abort();
+          };
+        }
+      }
+      const drawn = drawRegionFromSource({
+        canvas: target,
+        sourceCanvas: sourceCanvasRef.current,
+        expected,
+        bbox: cropBbox,
+        pageWidth,
+        pageHeight,
+        metrics
+      });
+      if (drawn.ok) {
+        setImage({
+          status: "ready",
+          width: drawn.width,
+          height: drawn.height,
+          pixelWidth: drawn.pixelWidth,
+          pixelHeight: drawn.pixelHeight,
+          sourceKind: "reuse"
+        });
+        recordPerfCountFor(perfEpoch, "preview:reuse", 1);
+        readyRef.current?.("reuse");
+        if (drawn.sufficient) {
+          return () => {
+            disposed = true;
+            controller.abort();
+          };
+        }
+        previewTasks.subscribe(
+          cacheKey,
+          async ({ signal }) => {
+            const page = await pdf.getPage(pageIndex + 1);
+            const result = await renderEquationCropCanvas(
+              page,
+              cropBbox,
+              {
+                displayWidth,
+                devicePixelRatio: dpr,
+                maxPixels: 32e5,
+                maxScale: 5,
+                purpose: "preview-hd"
+              },
+              signal
+            );
+            recordPerfCountFor(perfEpoch, "preview:hd", 1);
+            return result;
+          },
+          controller.signal,
+          1
+        ).then((result) => {
+          if (disposed || controller.signal.aborted) return;
+          previewCache.set(cacheKey, {
+            canvas: result.canvas,
+            bytes: result.pixelWidth * result.pixelHeight * 4,
+            sessionId,
+            documentId,
+            pageIndex,
+            revision,
+            pixelWidth: result.pixelWidth,
+            pixelHeight: result.pixelHeight,
+            width: result.width,
+            height: result.height
+          });
+          recordPerfGaugeFor(perfEpoch, "previewCacheBytes", previewCache.stats().bytes);
+          if (drawPreparedImage(
+            canvasRef.current,
+            result.canvas,
+            result.pixelWidth,
+            result.pixelHeight
+          )) {
+            setImage({
+              status: "ready",
+              width: result.width,
+              height: result.height,
+              pixelWidth: result.pixelWidth,
+              pixelHeight: result.pixelHeight,
+              sourceKind: "hd"
+            });
+            upgradeRef.current?.("hd");
+          }
+        }).catch((error3) => {
+          if (disposed || controller.signal.aborted || isAbort(error3) || isAbortError(error3)) {
+            return;
+          }
+          setImage((previous) => previous.status === "ready" ? previous : { status: "error" });
+        });
+        return () => {
+          disposed = true;
+          controller.abort();
+        };
+      }
+      recordPerfCountFor(perfEpoch, "preview:wait", 1);
+      const runFallback = () => {
+        if (disposed || controller.signal.aborted) return;
+        previewTasks.subscribe(
+          cacheKey,
+          async ({ signal }) => {
+            const page = await pdf.getPage(pageIndex + 1);
+            const result = await renderEquationCropCanvas(
+              page,
+              cropBbox,
+              {
+                displayWidth,
+                devicePixelRatio: dpr,
+                maxPixels: 32e5,
+                maxScale: 5,
+                purpose: "preview-hd"
+              },
+              signal
+            );
+            recordPerfCountFor(perfEpoch, "preview:fallback", 1);
+            return result;
+          },
+          controller.signal,
+          1
+        ).then((result) => {
+          if (disposed || controller.signal.aborted) return;
+          previewCache.set(cacheKey, {
+            canvas: result.canvas,
+            bytes: result.pixelWidth * result.pixelHeight * 4,
+            sessionId,
+            documentId,
+            pageIndex,
+            revision,
+            pixelWidth: result.pixelWidth,
+            pixelHeight: result.pixelHeight,
+            width: result.width,
+            height: result.height
+          });
+          recordPerfGaugeFor(perfEpoch, "previewCacheBytes", previewCache.stats().bytes);
+          if (drawPreparedImage(
+            canvasRef.current,
+            result.canvas,
+            result.pixelWidth,
+            result.pixelHeight
+          )) {
+            setImage({
+              status: "ready",
+              width: result.width,
+              height: result.height,
+              pixelWidth: result.pixelWidth,
+              pixelHeight: result.pixelHeight,
+              sourceKind: "fallback"
+            });
+            readyRef.current?.("fallback");
+          }
+        }).catch((error3) => {
+          if (disposed || controller.signal.aborted || isAbort(error3) || isAbortError(error3)) {
+            return;
+          }
+          setImage({ status: "error" });
+          errorRef.current?.();
+        });
+      };
+      timer = window.setTimeout(runFallback, 600);
+      return () => {
+        disposed = true;
+        if (timer !== null) window.clearTimeout(timer);
+        controller.abort();
+      };
+    }, [
+      cacheKey,
+      canvasRef,
+      cropBbox,
+      displayWidth,
+      documentId,
+      dpr,
+      expected,
+      metrics,
+      pageHeight,
+      pageIndex,
+      pageWidth,
+      pdf,
+      previewCache,
+      previewTasks,
+      revision,
+      sessionId,
+      sourceCanvasRef,
+      sourceToken,
+      visible
+    ]);
     return image2;
   }
   function clampNumber(value, min, max) {
@@ -47610,12 +49295,13 @@ var PdfMathReaderPlugin = (() => {
     bbox,
     label,
     caption,
-    preview,
+    previewImage,
     saveName,
     onNotify,
     onClose
   }) {
     const stageRef = (0, import_react2.useRef)(null);
+    const viewerCanvasRef = (0, import_react2.useRef)(null);
     const closeRef = (0, import_react2.useRef)(null);
     const dragRef = (0, import_react2.useRef)(null);
     const lastRenderKeyRef = (0, import_react2.useRef)("");
@@ -47627,7 +49313,7 @@ var PdfMathReaderPlugin = (() => {
     const [pan, setPan] = (0, import_react2.useState)({ x: 0, y: 0 });
     const [panning, setPanning] = (0, import_react2.useState)(false);
     const [image2, setImage] = (0, import_react2.useState)(
-      typeof preview === "string" && preview !== "" ? { status: "preview", dataUrl: preview } : { status: "loading" }
+      previewImage?.canvas !== void 0 ? { status: "preview", ...previewImage } : { status: "loading" }
     );
     const stage = useElementSize(stageRef);
     const quarterTurn = rotation % 180 !== 0;
@@ -47651,23 +49337,39 @@ var PdfMathReaderPlugin = (() => {
     const renderWidth = Math.max(240, Math.min(4096, Math.round(fitWidth * quality)));
     const renderKey = `${pageIndex}:${bbox.join(",")}:${rotation}:${renderWidth}`;
     (0, import_react2.useEffect)(() => {
+      const canvas = viewerCanvasRef.current;
+      if (canvas === null || image2.canvas === void 0) return;
+      drawPreparedImage(
+        canvas,
+        image2.canvas,
+        image2.pixelWidth ?? image2.canvas.width,
+        image2.pixelHeight ?? image2.canvas.height
+      );
+    }, [image2]);
+    (0, import_react2.useEffect)(() => {
       if (stage.width === 0 || fitWidth <= 0) return void 0;
       if (lastRenderKeyRef.current === renderKey) return void 0;
       lastRenderKeyRef.current = renderKey;
       let cancelled = false;
+      const controller = new AbortController();
       const timer = window.setTimeout(() => {
         pdf.getPage(pageIndex + 1).then(
-          (page) => renderEquationCrop(page, bbox, {
-            rotation,
-            displayWidth: renderWidth,
-            devicePixelRatio: Math.min(window.devicePixelRatio || 1, 2),
-            maxPixels: 16e6,
-            maxScale: 10
-          })
+          (page) => renderEquationCropCanvas(
+            page,
+            bbox,
+            {
+              rotation,
+              displayWidth: renderWidth,
+              devicePixelRatio: Math.min(window.devicePixelRatio || 1, 2),
+              maxPixels: 16e6,
+              maxScale: 10
+            },
+            controller.signal
+          )
         ).then((result) => {
           if (!cancelled) setImage({ status: "ready", ...result });
-        }).catch(() => {
-          if (!cancelled) {
+        }).catch((error3) => {
+          if (!cancelled && !isAbort(error3) && !isAbortError(error3)) {
             setImage(
               (previous) => previous.status === "ready" || previous.status === "preview" ? previous : { status: "error" }
             );
@@ -47676,6 +49378,7 @@ var PdfMathReaderPlugin = (() => {
       }, 80);
       return () => {
         cancelled = true;
+        controller.abort();
         window.clearTimeout(timer);
         if (lastRenderKeyRef.current === renderKey) lastRenderKeyRef.current = "";
       };
@@ -47929,12 +49632,14 @@ var PdfMathReaderPlugin = (() => {
               onDoubleClick: () => setZoom((value) => value > 1.05 ? 1 : 2),
               children: [
                 (image2.status === "ready" || image2.status === "preview") && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-                  "img",
+                  "canvas",
                   {
+                    ref: viewerCanvasRef,
                     className: "pmr-viewer-image",
-                    src: image2.dataUrl,
-                    alt: caption ?? label,
-                    draggable: false,
+                    role: "img",
+                    "aria-label": caption ?? label,
+                    width: image2.pixelWidth ?? void 0,
+                    height: image2.pixelHeight ?? void 0,
                     style: {
                       width: displayWidth,
                       height: displayHeight,
@@ -48096,9 +49801,15 @@ var PdfMathReaderPlugin = (() => {
     equation,
     pdf,
     documentName,
-    fingerprint,
+    documentId,
+    sessionId,
     pageIndex,
-    cache,
+    pageWidth,
+    pageHeight,
+    previewCache,
+    previewTasks,
+    sourceCanvasRef,
+    sourceToken,
     cacheVersion,
     active,
     onLocate,
@@ -48106,30 +49817,74 @@ var PdfMathReaderPlugin = (() => {
     onAdjust,
     onCopy,
     onNotify,
+    onPreviewReady,
+    onPreviewUpgrade,
+    onPreviewError,
+    onPresence,
     saveOrdinal = 0
   }) {
     const [zoomOpen, setZoomOpen] = (0, import_react2.useState)(false);
+    const [zoomPreview, setZoomPreview] = (0, import_react2.useState)(null);
+    const previewCanvasRef = (0, import_react2.useRef)(null);
+    const shellRef = (0, import_react2.useRef)(null);
+    const presence = useViewportPresence(shellRef);
+    const visible = presence.near;
+    (0, import_react2.useEffect)(() => {
+      onPresence?.(equation.id, presence);
+    }, [equation.id, onPresence, presence.near, presence.visible]);
     const cropBbox = equation.imageBbox ?? equation.bbox;
     const bboxWidth = Math.max(1, cropBbox[2] - cropBbox[0]);
     const displayWidth = Math.min(760, Math.max(140, bboxWidth * 1.7));
     const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
     const cacheKey = [
-      fingerprint,
+      sessionId,
       pageIndex,
       equation.id,
       cropBbox.map((value) => Math.round(value * 10) / 10).join(","),
       Math.round(displayWidth),
-      dpr
+      dpr,
+      cacheVersion
     ].join(":");
-    const image2 = useCropImage({
+    const image2 = useRegionPreview({
       pdf,
       pageIndex,
-      cache,
+      documentId,
+      sessionId,
+      revision: cacheVersion,
+      pageWidth,
+      pageHeight,
+      previewCache,
+      previewTasks,
       cacheKey,
       cropBbox,
       displayWidth,
-      cacheVersion
+      canvasRef: previewCanvasRef,
+      sourceCanvasRef,
+      sourceToken,
+      visible,
+      onReady: (kind) => onPreviewReady(equation.id, kind),
+      onUpgrade: (kind) => onPreviewUpgrade(equation.id, kind),
+      onError: () => onPreviewError(equation.id)
     });
+    const openZoom = () => {
+      const source = previewCanvasRef.current;
+      let copy = null;
+      if (source !== null && image2.status === "ready" && source.width > 0) {
+        const canvas = copyPreviewCanvas(source, source.width, source.height);
+        if (canvas !== null) {
+          copy = { canvas, pixelWidth: canvas.width, pixelHeight: canvas.height };
+        }
+      }
+      setZoomPreview(copy);
+      setZoomOpen(true);
+    };
+    const closeZoom = () => {
+      setZoomOpen(false);
+      setZoomPreview((previous) => {
+        releasePreviewCanvas(previous?.canvas);
+        return null;
+      });
+    };
     const label = equation.equationNumber === null || equation.equationNumber === void 0 ? tt("equation.unnumbered") : tt("equation.numbered", { number: equation.equationNumber });
     const saveName = saveFileName({
       documentName,
@@ -48141,6 +49896,8 @@ var PdfMathReaderPlugin = (() => {
     return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
       "section",
       {
+        ref: shellRef,
+        "data-pmr-preview-id": equation.id,
         className: `pmr-eq-card ${active ? "is-active" : ""}`,
         "aria-label": label,
         children: [
@@ -48184,7 +49941,7 @@ $$`),
                 "button",
                 {
                   type: "button",
-                  onClick: () => setZoomOpen(true),
+                  onClick: openZoom,
                   title: tt("equation.zoom"),
                   "aria-label": tt("equation.zoom"),
                   disabled: image2.status !== "ready",
@@ -48204,7 +49961,7 @@ $$`),
               )
             ] })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
             "div",
             {
               className: "pmr-eq-scroll",
@@ -48217,20 +49974,26 @@ $$`),
                   onLocate(equation);
                 }
               },
-              children: image2.status === "ready" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-                "img",
-                {
-                  className: "pmr-eq-image",
-                  src: image2.dataUrl,
-                  width: image2.width,
-                  height: image2.height,
-                  alt: equation.text,
-                  draggable: false
-                }
-              ) : image2.status === "error" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-eq-fallback", children: equation.text }) : /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "pmr-eq-loading", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-spinner" }),
-                tt("equation.rendering")
-              ] })
+              children: [
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                  "canvas",
+                  {
+                    ref: previewCanvasRef,
+                    className: "pmr-eq-image",
+                    role: "img",
+                    "aria-label": equation.text,
+                    style: {
+                      display: image2.status === "ready" ? "block" : "none",
+                      width: image2.status === "ready" ? image2.width : void 0,
+                      height: image2.status === "ready" ? image2.height : void 0
+                    }
+                  }
+                ),
+                image2.status === "error" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-eq-fallback", children: equation.text }) : image2.status === "loading" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "pmr-eq-loading", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-spinner" }),
+                  tt("equation.rendering")
+                ] }) : null
+              ]
             }
           ),
           /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("footer", { className: "pmr-eq-foot", children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { children: tt("equation.hint") }) }),
@@ -48243,10 +50006,10 @@ $$`),
               bbox: equation.bbox,
               label,
               caption: equation.text,
-              preview: image2.status === "ready" ? image2.dataUrl : "",
+              previewImage: zoomPreview,
               saveName,
               onNotify,
-              onClose: () => setZoomOpen(false)
+              onClose: closeZoom
             }
           )
         ]
@@ -48258,9 +50021,15 @@ $$`),
     figure,
     pdf,
     documentName,
-    fingerprint,
+    documentId,
+    sessionId,
     pageIndex,
-    cache,
+    pageWidth,
+    pageHeight,
+    previewCache,
+    previewTasks,
+    sourceCanvasRef,
+    sourceToken,
     cacheVersion,
     active,
     onLocate,
@@ -48269,31 +50038,75 @@ $$`),
     onRestore,
     onCopy,
     onNotify,
+    onPreviewReady,
+    onPreviewUpgrade,
+    onPreviewError,
+    onPresence,
     saveOrdinal = 0
   }) {
     const [zoomOpen, setZoomOpen] = (0, import_react2.useState)(false);
+    const [zoomPreview, setZoomPreview] = (0, import_react2.useState)(null);
+    const previewCanvasRef = (0, import_react2.useRef)(null);
+    const shellRef = (0, import_react2.useRef)(null);
+    const presence = useViewportPresence(shellRef);
+    const visible = presence.near;
+    (0, import_react2.useEffect)(() => {
+      onPresence?.(figure.id, presence);
+    }, [figure.id, onPresence, presence.near, presence.visible]);
     const isTable = figure.kind === "table";
     const cropBbox = figure.bbox;
     const bboxWidth = Math.max(1, cropBbox[2] - cropBbox[0]);
     const displayWidth = Math.min(isTable ? 960 : 760, Math.max(160, bboxWidth * 1.7));
     const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
     const cacheKey = [
-      fingerprint,
+      sessionId,
       pageIndex,
       figure.id,
       cropBbox.map((value) => Math.round(value * 10) / 10).join(","),
       Math.round(displayWidth),
-      dpr
+      dpr,
+      cacheVersion
     ].join(":");
-    const image2 = useCropImage({
+    const image2 = useRegionPreview({
       pdf,
       pageIndex,
-      cache,
+      documentId,
+      sessionId,
+      revision: cacheVersion,
+      pageWidth,
+      pageHeight,
+      previewCache,
+      previewTasks,
       cacheKey,
       cropBbox,
       displayWidth,
-      cacheVersion
+      canvasRef: previewCanvasRef,
+      sourceCanvasRef,
+      sourceToken,
+      visible,
+      onReady: (kind) => onPreviewReady(figure.id, kind),
+      onUpgrade: (kind) => onPreviewUpgrade(figure.id, kind),
+      onError: () => onPreviewError(figure.id)
     });
+    const openZoom = () => {
+      const source = previewCanvasRef.current;
+      let copy = null;
+      if (source !== null && image2.status === "ready" && source.width > 0) {
+        const canvas = copyPreviewCanvas(source, source.width, source.height);
+        if (canvas !== null) {
+          copy = { canvas, pixelWidth: canvas.width, pixelHeight: canvas.height };
+        }
+      }
+      setZoomPreview(copy);
+      setZoomOpen(true);
+    };
+    const closeZoom = () => {
+      setZoomOpen(false);
+      setZoomPreview((previous) => {
+        releasePreviewCanvas(previous?.canvas);
+        return null;
+      });
+    };
     const label = isTable ? figure.tableNumber === null || figure.tableNumber === void 0 ? tt("table.unnumbered") : tt("table.numbered", { number: figure.tableNumber }) : figure.figureNumber === null || figure.figureNumber === void 0 ? tt("figure.unnumbered") : tt("figure.numbered", { number: figure.figureNumber });
     const labels = Array.isArray(figure.labels) ? figure.labels : [];
     const labelText = labels.map((line) => line.text).join("\n");
@@ -48304,131 +50117,146 @@ $$`),
       number: isTable ? figure.tableNumber : figure.figureNumber,
       ordinal: saveOrdinal
     });
-    return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("section", { className: `pmr-eq-card pmr-fig-card ${active ? "is-active" : ""}`, "aria-label": label, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("header", { className: "pmr-eq-head", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-eq-label", children: label }),
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-eq-badge", children: isTable ? tt("figure.table") : tt("figure.auto") }),
-        figure.detectionSource === "manual" && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-eq-badge is-manual", children: tt("figure.manual") }),
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "pmr-eq-actions", children: [
-          labelText !== "" && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-            "button",
+    return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
+      "section",
+      {
+        ref: shellRef,
+        "data-pmr-preview-id": figure.id,
+        className: `pmr-eq-card pmr-fig-card ${active ? "is-active" : ""}`,
+        "aria-label": label,
+        children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("header", { className: "pmr-eq-head", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-eq-label", children: label }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-eq-badge", children: isTable ? tt("figure.table") : tt("figure.auto") }),
+            figure.detectionSource === "manual" && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-eq-badge is-manual", children: tt("figure.manual") }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "pmr-eq-actions", children: [
+              labelText !== "" && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                "button",
+                {
+                  type: "button",
+                  onClick: () => onCopy(labelText),
+                  title: tt("figure.copyLabels"),
+                  "aria-label": tt("figure.copyLabels"),
+                  children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(Icon, { name: "copy", size: 12 })
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                "button",
+                {
+                  type: "button",
+                  onClick: () => onLocate(figure),
+                  title: tt("figure.locate"),
+                  "aria-label": tt("figure.locate"),
+                  children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(Icon, { name: "search", size: 12 })
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                "button",
+                {
+                  type: "button",
+                  onClick: () => onAdjust(figure),
+                  title: tt("figure.adjust"),
+                  "aria-label": tt("figure.adjust"),
+                  children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(Icon, { name: "crop", size: 12 })
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                "button",
+                {
+                  type: "button",
+                  onClick: openZoom,
+                  title: tt("figure.zoom"),
+                  "aria-label": tt("figure.zoom"),
+                  children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(Icon, { name: "expand", size: 12 })
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                ImageExport,
+                {
+                  tt,
+                  pdf,
+                  pageIndex,
+                  bbox: cropBbox,
+                  saveName,
+                  onNotify
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                "button",
+                {
+                  type: "button",
+                  className: "pmr-eq-remove",
+                  onClick: () => onRemove(figure),
+                  title: tt(isTable ? "table.notTable" : "figure.notFigure"),
+                  "aria-label": tt(isTable ? "table.notTable" : "figure.notFigure"),
+                  children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(Icon, { name: "close", size: 11 })
+                }
+              )
+            ] })
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
+            "div",
             {
-              type: "button",
-              onClick: () => onCopy(labelText),
-              title: tt("figure.copyLabels"),
-              "aria-label": tt("figure.copyLabels"),
-              children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(Icon, { name: "copy", size: 12 })
-            }
-          ),
-          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-            "button",
-            {
-              type: "button",
+              className: "pmr-eq-scroll",
+              role: "button",
+              tabIndex: 0,
               onClick: () => onLocate(figure),
-              title: tt("figure.locate"),
-              "aria-label": tt("figure.locate"),
-              children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(Icon, { name: "search", size: 12 })
+              onKeyDown: (event) => {
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  onLocate(figure);
+                }
+              },
+              children: [
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                  "canvas",
+                  {
+                    ref: previewCanvasRef,
+                    className: "pmr-eq-image",
+                    role: "img",
+                    "aria-label": figure.caption ?? label,
+                    style: {
+                      display: image2.status === "ready" ? "block" : "none",
+                      width: image2.status === "ready" ? image2.width : void 0,
+                      height: image2.status === "ready" ? image2.height : void 0
+                    }
+                  }
+                ),
+                image2.status === "error" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-eq-fallback", children: tt("figure.renderFailed") }) : image2.status === "loading" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "pmr-eq-loading", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-spinner" }),
+                  tt("figure.rendering")
+                ] }) : null
+              ]
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-            "button",
-            {
-              type: "button",
-              onClick: () => onAdjust(figure),
-              title: tt("figure.adjust"),
-              "aria-label": tt("figure.adjust"),
-              children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(Icon, { name: "crop", size: 12 })
-            }
-          ),
-          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-            "button",
-            {
-              type: "button",
-              onClick: () => setZoomOpen(true),
-              title: tt("figure.zoom"),
-              "aria-label": tt("figure.zoom"),
-              children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(Icon, { name: "expand", size: 12 })
-            }
-          ),
-          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-            ImageExport,
+          labels.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("details", { className: "pmr-fig-labels", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("summary", { children: tt(isTable ? "table.labels" : "figure.labels", { count: labels.length }) }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { className: "pmr-fig-note", children: tt(isTable ? "table.labelsHint" : "figure.labelsHint") }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-fig-label-list", children: labels.map((line, index) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-fig-label", children: line.text }, `${figure.id}-label-${index}`)) })
+          ] }),
+          isTable && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-eq-foot", children: tt("figure.tableHint") }),
+          figure.detectionSource === "manual" && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-eq-reset", children: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("button", { type: "button", className: "pmr-btn pmr-btn-ghost", onClick: () => onRestore(figure), children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(Icon, { name: "refresh", size: 11 }),
+            tt("equation.restore")
+          ] }) }),
+          zoomOpen && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+            RegionViewer,
             {
               tt,
               pdf,
               pageIndex,
               bbox: cropBbox,
+              label,
+              caption: figure.caption ?? "",
+              previewImage: zoomPreview,
               saveName,
-              onNotify
-            }
-          ),
-          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-            "button",
-            {
-              type: "button",
-              className: "pmr-eq-remove",
-              onClick: () => onRemove(figure),
-              title: tt(isTable ? "table.notTable" : "figure.notFigure"),
-              "aria-label": tt(isTable ? "table.notTable" : "figure.notFigure"),
-              children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(Icon, { name: "close", size: 11 })
+              onNotify,
+              onClose: closeZoom
             }
           )
-        ] })
-      ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-        "div",
-        {
-          className: "pmr-eq-scroll",
-          role: "button",
-          tabIndex: 0,
-          onClick: () => onLocate(figure),
-          onKeyDown: (event) => {
-            if (event.key === "Enter" || event.key === " ") {
-              event.preventDefault();
-              onLocate(figure);
-            }
-          },
-          children: image2.status === "ready" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-            "img",
-            {
-              className: "pmr-eq-image",
-              src: image2.dataUrl,
-              width: image2.width,
-              height: image2.height,
-              alt: figure.caption ?? label,
-              draggable: false
-            }
-          ) : image2.status === "error" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-eq-fallback", children: tt("figure.renderFailed") }) : /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "pmr-eq-loading", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-spinner" }),
-            tt("figure.rendering")
-          ] })
-        }
-      ),
-      labels.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("details", { className: "pmr-fig-labels", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("summary", { children: tt(isTable ? "table.labels" : "figure.labels", { count: labels.length }) }),
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { className: "pmr-fig-note", children: tt(isTable ? "table.labelsHint" : "figure.labelsHint") }),
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-fig-label-list", children: labels.map((line, index) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-fig-label", children: line.text }, `${figure.id}-label-${index}`)) })
-      ] }),
-      isTable && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-eq-foot", children: tt("figure.tableHint") }),
-      figure.detectionSource === "manual" && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-eq-reset", children: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("button", { type: "button", className: "pmr-btn pmr-btn-ghost", onClick: () => onRestore(figure), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(Icon, { name: "refresh", size: 11 }),
-        tt("equation.restore")
-      ] }) }),
-      zoomOpen && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-        RegionViewer,
-        {
-          tt,
-          pdf,
-          pageIndex,
-          bbox: cropBbox,
-          label,
-          caption: figure.caption ?? "",
-          preview: image2.status === "ready" ? image2.dataUrl : "",
-          saveName,
-          onNotify,
-          onClose: () => setZoomOpen(false)
-        }
-      )
-    ] });
+        ]
+      }
+    );
   }
   var ReaderErrorBoundary = class extends import_react2.Component {
     constructor(props) {
@@ -48525,10 +50353,16 @@ $$`),
     const [renderState, setRenderState] = (0, import_react2.useState)("idle");
     const [renderError3, setRenderError] = (0, import_react2.useState)("");
     const [renderNonce, setRenderNonce] = (0, import_react2.useState)(0);
+    const [textLayerTick, setTextLayerTick] = (0, import_react2.useState)(0);
     const [viewerWidth, setViewerWidth] = (0, import_react2.useState)(860);
     const [zoomMode, setZoomMode] = (0, import_react2.useState)("fit");
     const [zoom, setZoom] = (0, import_react2.useState)(1.2);
     const [railTab, setRailTab] = (0, import_react2.useState)("outline");
+    const [outlineState, setOutlineState] = (0, import_react2.useState)({
+      status: "idle",
+      sessionId: 0,
+      entries: []
+    });
     const [references, setReferences] = (0, import_react2.useState)({
       status: "idle",
       heading: "",
@@ -48607,12 +50441,38 @@ $$`),
     const dragDepthRef = (0, import_react2.useRef)(0);
     const wheelLockRef = (0, import_react2.useRef)(0);
     const openTaskRef = (0, import_react2.useRef)(0);
+    const documentSessionSeqRef = (0, import_react2.useRef)(0);
     const pendingFocusRef = (0, import_react2.useRef)(null);
     const pendingScrollRef = (0, import_react2.useRef)(null);
     const focusRequestIdRef = (0, import_react2.useRef)(0);
     const equationOverridesRef = (0, import_react2.useRef)(equationOverrides);
     equationOverridesRef.current = equationOverrides;
-    const equationImageCacheRef = (0, import_react2.useRef)(/* @__PURE__ */ new Map());
+    const outlineAbortRef = (0, import_react2.useRef)(null);
+    const outlineRunRef = (0, import_react2.useRef)(null);
+    const foregroundBusyRef = (0, import_react2.useRef)(false);
+    const perfRequestRef = (0, import_react2.useRef)(null);
+    const perfBindingRef = (0, import_react2.useRef)(null);
+    const renderVersionRef = (0, import_react2.useRef)(0);
+    const modelRevisionRef = (0, import_react2.useRef)(modelRevision);
+    modelRevisionRef.current = modelRevision;
+    const rightScrollRef = (0, import_react2.useRef)(null);
+    const railReadinessRef = (0, import_react2.useRef)(null);
+    if (railReadinessRef.current === null) {
+      railReadinessRef.current = createRailReadiness();
+    }
+    const railExcludedRef = (0, import_react2.useRef)("");
+    const previewCacheRef = (0, import_react2.useRef)(null);
+    if (previewCacheRef.current === null) {
+      previewCacheRef.current = createPreviewCache();
+    }
+    const previewTasksRef = (0, import_react2.useRef)(null);
+    if (previewTasksRef.current === null) {
+      previewTasksRef.current = createSharedTasks({ concurrency: 1 });
+    }
+    const textLayerTrackerRef = (0, import_react2.useRef)(null);
+    if (textLayerTrackerRef.current === null) {
+      textLayerTrackerRef.current = createTextLayerTracker();
+    }
     const equationDragRef = (0, import_react2.useRef)(null);
     const figureDragRef = (0, import_react2.useRef)(null);
     const searchInputRef = (0, import_react2.useRef)(null);
@@ -48633,6 +50493,8 @@ $$`),
       [pageModel]
     );
     const readingBlocks = reading.blocks;
+    const pageModelMatches = doc !== null && pageModel !== null && pageModel.documentId === doc.fingerprint && pageModel.pageIndex === pageIndex && pageModel.revision === modelRevision;
+    const railBlocks = pageModelMatches ? readingBlocks : [];
     const saveOrdinals = (0, import_react2.useMemo)(() => exportOrdinals(readingBlocks), [readingBlocks]);
     const readingUnits = reading.units;
     const unitById = (0, import_react2.useMemo)(
@@ -48648,6 +50510,99 @@ $$`),
     const currentScale = pageScale;
     const activeLines = pageModel?.paragraphs.find((paragraph2) => paragraph2.id === activeParagraph)?.lines ?? [];
     const docFingerprint = doc?.fingerprint ?? "";
+    const sourceToken = [
+      doc?.sessionId ?? 0,
+      pageIndex,
+      modelRevision,
+      renderNonce,
+      renderState,
+      Math.round((pageSize?.width ?? 0) * 100),
+      Math.round((pageSize?.height ?? 0) * 100)
+    ].join(":");
+    foregroundBusyRef.current = doc === null || renderState !== "ready" || pageModel === null || pageModel.documentId !== doc.fingerprint || pageModel.pageIndex !== pageIndex || pageModel.revision !== modelRevision || progress?.running === true;
+    const railMaybeComplete = (0, import_react2.useCallback)((binding) => {
+      if (binding === null || binding === void 0) return;
+      if (railExcludedRef.current === `${binding.request.id}:${binding.renderVersion}`) return;
+      const rail = railReadinessRef.current;
+      if (!rail.isComplete() || rail.isRecorded()) return;
+      afterNextPaint(() => {
+        if (perfBindingRef.current !== binding) return;
+        if (perfRequestRef.current !== binding.request) return;
+        const meta = docRef.current;
+        if (meta === null || meta.sessionId !== binding.sessionId) return;
+        if (pageIndexRef.current !== binding.pageIndex) return;
+        if (modelRevisionRef.current !== binding.revision) return;
+        if (!rail.isComplete() || !rail.markRecorded()) return;
+        if (railExcludedRef.current === `${binding.request.id}:${binding.renderVersion}`) return;
+        markPerfStage(binding.request, "rail", {
+          page: binding.pageIndex,
+          reason: "visible-cards"
+        });
+      });
+    }, []);
+    const currentBindingMatches = (0, import_react2.useCallback)((binding) => {
+      if (binding === null || perfRequestRef.current !== binding.request) return false;
+      const meta = docRef.current;
+      if (meta === null || meta.sessionId !== binding.sessionId) return false;
+      if (pageIndexRef.current !== binding.pageIndex) return false;
+      if (modelRevisionRef.current !== binding.revision) return false;
+      return railReadinessRef.current.matches({
+        requestId: binding.request.id,
+        renderVersion: binding.renderVersion,
+        pageIndex: binding.pageIndex,
+        sessionId: binding.sessionId,
+        revision: binding.revision
+      });
+    }, []);
+    const handlePreviewReady = (0, import_react2.useCallback)(
+      (cardId, kind = "preview") => {
+        const binding = perfBindingRef.current;
+        if (!currentBindingMatches(binding)) return;
+        const result = railReadinessRef.current.recordReady(cardId, kind);
+        if (!result.accepted) return;
+        if (result.preload === true) {
+          recordPerfCountFor(binding.perfEpoch, "rail:preload-ready", 1);
+        }
+        if (result.visible === true && result.completes === true) {
+          railMaybeComplete(binding);
+        }
+      },
+      [currentBindingMatches, railMaybeComplete]
+    );
+    const handlePreviewUpgrade = (0, import_react2.useCallback)(
+      (cardId) => {
+        const binding = perfBindingRef.current;
+        if (!currentBindingMatches(binding)) return;
+        const result = railReadinessRef.current.recordUpgrade(cardId);
+        if (result.visible === true) {
+          recordPerfCountFor(binding.perfEpoch, "rail:hd-upgrade", 1);
+        }
+      },
+      [currentBindingMatches]
+    );
+    const handlePreviewError = (0, import_react2.useCallback)(
+      (cardId) => {
+        const binding = perfBindingRef.current;
+        if (!currentBindingMatches(binding)) return;
+        const result = railReadinessRef.current.recordError(cardId);
+        if (result.accepted === true && result.visible === true) {
+          recordPerfCountFor(binding.perfEpoch, "rail:errors", 1);
+        }
+      },
+      [currentBindingMatches]
+    );
+    const handlePreviewPresence = (0, import_react2.useCallback)(
+      (cardId, presence) => {
+        const binding = perfBindingRef.current;
+        if (!currentBindingMatches(binding)) return;
+        const rail = railReadinessRef.current;
+        if (!rail.isLocked()) return;
+        if (presence?.visible === true && !rail.isVisibleAtLock(cardId) && rail.recordReentry(cardId)) {
+          recordPerfCountFor(binding.perfEpoch, "rail:reentry", 1);
+        }
+      },
+      [currentBindingMatches]
+    );
     const pageOverrides = (0, import_react2.useMemo)(
       () => pageOverridesFor(equationOverrides, docFingerprint, pageIndex),
       [docFingerprint, equationOverrides, pageIndex]
@@ -48775,32 +50730,132 @@ $$`),
       }
     }, [narrowLayout, leftOpen, railTab, searchOverlayOpen]);
     (0, import_react2.useEffect)(() => {
+      outlineAbortRef.current?.abort();
+      outlineAbortRef.current = null;
+      outlineRunRef.current = null;
       if (doc === null) {
+        setOutlineState({ status: "idle", sessionId: 0, entries: [] });
         setReferences({ status: "idle", heading: "", pageIndex: null, entries: [] });
         return void 0;
       }
       const controller = new AbortController();
+      outlineAbortRef.current = controller;
+      setOutlineState({ status: "loading", sessionId: doc.sessionId, entries: [] });
       setReferences({ status: "loading", heading: "", pageIndex: null, entries: [] });
-      extractReferences(doc.pdf, doc.outline, { signal: controller.signal }).then((result) => {
-        if (controller.signal.aborted) return;
-        setReferences({
-          status: "ready",
-          heading: result?.heading ?? "",
-          pageIndex: result?.pageIndex ?? null,
-          entries: Array.isArray(result?.entries) ? result.entries : []
-        });
-      }).catch((error3) => {
-        if (controller.signal.aborted) return;
-        console.warn("pdf-math-reader: reference extraction failed", error3);
-        setReferences({ status: "error", heading: "", pageIndex: null, entries: [] });
-      });
-      return () => controller.abort();
+      return () => {
+        controller.abort();
+        if (outlineAbortRef.current === controller) outlineAbortRef.current = null;
+      };
     }, [doc]);
+    (0, import_react2.useEffect)(() => {
+      const meta = doc;
+      if (meta === null || renderState !== "ready" || pageModel === null || pageModel.documentId !== meta.fingerprint || pageModel.pageIndex !== pageIndex || pageModel.revision !== modelRevision) {
+        return;
+      }
+      if (outlineRunRef.current === meta) return;
+      const controller = outlineAbortRef.current;
+      if (controller === null || controller.signal.aborted) return;
+      outlineRunRef.current = meta;
+      const load = async () => {
+        try {
+          const result = await loadOutlineState(meta.pdf, resolveOutline, {
+            signal: controller.signal,
+            batchSize: 4,
+            waitForIdle: (signal) => waitForIdleSlot(signal, () => foregroundBusyRef.current)
+          });
+          if (controller.signal.aborted || docRef.current !== meta) return;
+          if (result.status === "error") {
+            console.warn("pdf-math-reader: outline resolution failed");
+          }
+          setOutlineState({
+            status: result.status,
+            sessionId: meta.sessionId,
+            entries: result.entries
+          });
+        } catch (error3) {
+          if (controller.signal.aborted || docRef.current !== meta || isAbort(error3)) return;
+          console.warn("pdf-math-reader: outline resolution failed", error3);
+          setOutlineState({ status: "error", sessionId: meta.sessionId, entries: [] });
+        }
+      };
+      load();
+    }, [doc, pageIndex, pageModel, modelRevision, renderState]);
+    (0, import_react2.useEffect)(() => {
+      const meta = doc;
+      if (meta === null) return void 0;
+      if (outlineState.sessionId !== meta.sessionId || outlineState.status !== "ready" && outlineState.status !== "error") {
+        return void 0;
+      }
+      const controller = new AbortController();
+      setReferences({ status: "loading", heading: "", pageIndex: null, entries: [] });
+      const load = async () => {
+        try {
+          const library = await loadPdfJs();
+          if (controller.signal.aborted) return;
+          const result = await extractReferences(meta.pdf, outlineState.entries, {
+            signal: controller.signal,
+            library,
+            readPageText: (pageIndex2, page) => pageTextContent(meta, pageIndex2, page, { cache: false }),
+            beforePage: () => waitForIdleSlot(controller.signal, () => foregroundBusyRef.current)
+          });
+          if (controller.signal.aborted || docRef.current !== meta) return;
+          setReferences({
+            status: "ready",
+            heading: result?.heading ?? "",
+            pageIndex: result?.pageIndex ?? null,
+            entries: Array.isArray(result?.entries) ? result.entries : []
+          });
+        } catch (error3) {
+          if (controller.signal.aborted || docRef.current !== meta || isAbort(error3)) return;
+          console.warn("pdf-math-reader: reference extraction failed", error3);
+          setReferences({ status: "error", heading: "", pageIndex: null, entries: [] });
+        }
+      };
+      load();
+      return () => controller.abort();
+    }, [doc, outlineState]);
     (0, import_react2.useEffect)(() => {
       if (railTab === "references" && references.entries.length === 0) {
         setRailTab("outline");
       }
     }, [railTab, references.entries.length]);
+    (0, import_react2.useEffect)(() => {
+      const cache = previewCacheRef.current;
+      const tasks = previewTasksRef.current;
+      tasks.clear();
+      if (doc === null) {
+        cache.clear();
+        recordPerfGauge("previewCacheBytes", 0);
+        return;
+      }
+      cache.dropWhere((entry) => entry.sessionId !== doc.sessionId);
+      recordPerfGauge("previewCacheBytes", cache.stats().bytes);
+    }, [doc]);
+    (0, import_react2.useEffect)(() => {
+      if (doc === null) return;
+      if (!rightOpen || rightTab !== "translation") {
+        previewTasksRef.current.clear();
+        previewCacheRef.current.clear();
+        recordPerfGauge("previewCacheBytes", 0);
+        if (perfEnabled()) {
+          const binding = perfBindingRef.current;
+          if (binding !== null) {
+            const key = `${binding.request.id}:${binding.renderVersion}`;
+            if (railExcludedRef.current !== key) {
+              railExcludedRef.current = key;
+              recordPerfCountFor(binding.perfEpoch, "rail:disabled", 1);
+            }
+          }
+        }
+      }
+    }, [doc, rightOpen, rightTab]);
+    (0, import_react2.useEffect)(() => {
+      if (doc === null) return;
+      previewCacheRef.current.dropWhere(
+        (entry) => entry.sessionId !== doc.sessionId || entry.pageIndex !== pageIndex
+      );
+      recordPerfGauge("previewCacheBytes", previewCacheRef.current.stats().bytes);
+    }, [doc, pageIndex]);
     (0, import_react2.useEffect)(() => {
       const controller = new AbortController();
       fetchHealth(controller.signal).then((payload) => {
@@ -48877,6 +50932,46 @@ $$`),
       const meta = doc;
       let cancelled = false;
       const controller = new AbortController();
+      const tracing = perfEnabled();
+      const perfEpoch = tracing ? perfSessionId() : 0;
+      const renderVersion = tracing ? renderVersionRef.current += 1 : 0;
+      const perfReq = tracing ? perfRequestRef.current : null;
+      let perfBound = false;
+      if (tracing) {
+        if (perfReq !== null) {
+          const activeRequest = perfReq.record?.outcome === null;
+          const unboundRequest = perfReq.renderVersion === void 0;
+          if (activeRequest || unboundRequest) {
+            perfReq.renderVersion = renderVersion;
+            perfBindingRef.current = {
+              request: perfReq,
+              renderVersion,
+              pageIndex,
+              sessionId: meta.sessionId,
+              revision: modelRevision,
+              perfEpoch
+            };
+            railReadinessRef.current.begin({
+              requestId: perfReq.id,
+              renderVersion,
+              pageIndex,
+              sessionId: meta.sessionId,
+              revision: modelRevision
+            });
+            perfBound = true;
+          } else {
+            perfBindingRef.current = null;
+          }
+        } else {
+          perfBindingRef.current = null;
+        }
+      } else {
+        perfBindingRef.current = null;
+      }
+      const paintTicket = textLayerTrackerRef.current.beginPaint(
+        perfBound ? perfBindingRef.current : null,
+        renderVersion
+      );
       const cachedModel = readModel(meta, pageIndex);
       const shownModel = pageModelRef.current;
       const samePage = shownModel !== null && shownModel !== void 0 && shownModel.documentId === meta.fingerprint && shownModel.pageIndex === pageIndex;
@@ -48889,6 +50984,7 @@ $$`),
       } else {
         const base2 = modelBaseSize(cachedModel);
         const scale2 = pageDisplayScale(base2.width, viewerWidth, zoomMode, zoom);
+        cachedModel.revision = modelRevision;
         setPageModel(cachedModel);
         setPageSize({ width: base2.width * scale2, height: base2.height * scale2 });
         setPageScale(scale2);
@@ -48898,6 +50994,7 @@ $$`),
       const paintTextLayer = async (library, textContent, viewport) => {
         const container = textLayerRef.current;
         if (container === null || typeof library.TextLayer !== "function") return;
+        const hasText = Array.isArray(textContent?.items) && textContent.items.some((item) => typeof item?.str === "string" && item.str.trim() !== "");
         try {
           container.replaceChildren();
           container.style.setProperty("--scale-factor", String(viewport.scale));
@@ -48914,29 +51011,68 @@ $$`),
           if (cancelled) {
             textLayer.cancel();
             container.replaceChildren();
+          } else if (perfEnabled()) {
+            const written = paintTicket.complete({
+              pageIndex,
+              sessionId: meta.sessionId,
+              revision: modelRevision,
+              mode: hasText ? "text" : "empty"
+            });
+            if (written) setTextLayerTick((value) => value + 1);
           }
         } catch (error3) {
           if (!cancelled && !isAbort(error3)) {
             console.warn("pdf-math-reader: text layer failed", error3);
+            if (perfEnabled() && paintTicket.fail()) {
+              recordPerfCountFor(perfEpoch, "textLayer:failed", 1);
+            }
           }
         }
       };
       const rememberRaster = (snapshot, scale2, ratio, version2) => {
-        if (snapshot === null || snapshot === void 0) return;
-        snapshot.then((bitmap) => {
-          if (bitmap === null || bitmap === void 0) return;
-          if (docRef.current !== meta) {
-            releaseRaster({ bitmap });
+        storeRasterSnapshot({
+          snapshot,
+          meta,
+          pageIndex,
+          docRef,
+          perfEpoch,
+          scale: scale2,
+          ratio,
+          version: version2
+        });
+      };
+      let visibleMarked = false;
+      const markVisibleAfterPaint = (reason) => {
+        if (visibleMarked) return;
+        visibleMarked = true;
+        if (!perfBound || perfReq === null) return;
+        afterNextPaint(() => {
+          if (cancelled || perfRequestRef.current !== perfReq) return;
+          if (perfBindingRef.current === null || perfBindingRef.current.request !== perfReq || perfBindingRef.current.renderVersion !== renderVersion) {
             return;
           }
-          writeRaster(meta, pageIndex, {
-            bitmap,
-            bytes: bitmap.width * bitmap.height * 4,
-            ratio,
-            scale: scale2,
-            version: version2
+          markPerfStage(perfReq, "visible", {
+            page: pageIndex,
+            pixelWidth: canvasRef.current?.width ?? 0,
+            pixelHeight: canvasRef.current?.height ?? 0,
+            reason
           });
-        }).catch(() => {
+          finishPerfRequest(perfReq, "completed", { page: pageIndex });
+        });
+      };
+      const markHdAfterPaint = (reason) => {
+        if (!perfBound || perfReq === null) return;
+        afterNextPaint(() => {
+          if (cancelled || perfRequestRef.current !== perfReq) return;
+          if (perfBindingRef.current === null || perfBindingRef.current.request !== perfReq || perfBindingRef.current.renderVersion !== renderVersion) {
+            return;
+          }
+          markPerfStage(perfReq, "hd", {
+            page: pageIndex,
+            pixelWidth: canvasRef.current?.width ?? 0,
+            pixelHeight: canvasRef.current?.height ?? 0,
+            reason
+          });
         });
       };
       const run = async () => {
@@ -48954,6 +51090,17 @@ $$`),
           setPageScale(scale2);
           const ratio = pdfPixelRatio();
           const version2 = rasterSeqRef.current += 1;
+          const source = {
+            documentId: meta.fingerprint,
+            sessionId: meta.sessionId,
+            pageIndex,
+            revision: modelRevision,
+            scale: scale2,
+            ratio,
+            pageWidth: base2.width,
+            pageHeight: base2.height,
+            kind: "page"
+          };
           const snapshotWanted = supportsRasterSnapshot() && rasterFitsBudget(
             Math.floor(viewport.width * ratio),
             Math.floor(viewport.height * ratio)
@@ -48968,21 +51115,35 @@ $$`),
                 cachedRaster.bitmap,
                 viewport.width,
                 viewport.height,
-                controller.signal
+                controller.signal,
+                { source }
               );
               if (cancelled) return;
               setRenderState("ready");
               painted = exactRaster ? "exact" : "preview";
+              recordPerfCountFor(
+                perfEpoch,
+                exactRaster ? "rasterHit:exact" : "rasterHit:preview",
+                1
+              );
+              if (exactRaster) {
+                markVisibleAfterPaint("exact-hit");
+                markHdAfterPaint("exact-hit");
+              } else {
+                markVisibleAfterPaint("preview-hit");
+              }
             } catch (error3) {
               if (cancelled || controller.signal.aborted || isAbort(error3)) return;
               console.warn("pdf-math-reader: cached raster failed", error3);
+              painted = "none";
             }
           }
           if (painted !== "exact") {
             if (painted === "preview") {
               const offscreen = document.createElement("canvas");
               const result = await renderPdfPage(page, offscreen, scale2, controller.signal, {
-                snapshot: snapshotWanted
+                snapshot: snapshotWanted,
+                source
               });
               rememberRaster(result.snapshot, scale2, ratio, version2);
               if (cancelled) return;
@@ -48991,16 +51152,24 @@ $$`),
                 offscreen,
                 viewport.width,
                 viewport.height,
-                controller.signal
+                controller.signal,
+                { source }
               );
             } else {
               const result = await renderPdfPage(page, canvas, scale2, controller.signal, {
-                snapshot: snapshotWanted
+                snapshot: snapshotWanted,
+                source
               });
               rememberRaster(result.snapshot, scale2, ratio, version2);
             }
             if (cancelled) return;
             setRenderState("ready");
+            if (painted === "preview") {
+              markHdAfterPaint("preview-upgrade");
+            } else {
+              markVisibleAfterPaint("miss");
+              markHdAfterPaint("miss");
+            }
           }
           if (cachedModel === void 0) {
             const figuresPromise = pageFigureRegions(meta, pageIndex, page, library, base2);
@@ -49010,6 +51179,7 @@ $$`),
             } catch (error3) {
               console.warn("pdf-math-reader: text extraction failed", error3);
               textContent = void 0;
+              recordPerfCountFor(perfEpoch, "text:failed", 1);
             }
             if (cancelled) return;
             if (textContent !== void 0) void paintTextLayer(library, textContent, viewport);
@@ -49033,6 +51203,7 @@ $$`),
             if (docRef.current !== meta) return;
             model.documentId = meta.fingerprint;
             model.pageIndex = pageIndex;
+            model.revision = modelRevision;
             if (textContent !== void 0) writeModel(meta, pageIndex, model);
             if (pageIndexRef.current === pageIndex) setPageModel(model);
           } else {
@@ -49042,12 +51213,15 @@ $$`),
             } catch (error3) {
               console.warn("pdf-math-reader: text extraction failed", error3);
               textContent = void 0;
+              recordPerfCountFor(perfEpoch, "text:failed", 1);
             }
             if (cancelled || textContent === void 0) return;
             void paintTextLayer(library, textContent, viewport);
           }
         } catch (error3) {
           if (cancelled || controller.signal.aborted || isAbort(error3)) return;
+          failPerfRequest(perfReq);
+          recordPerfCountFor(perfEpoch, "render:failed", 1);
           setRenderError(error3?.message ?? ttRef.current("error.render"));
           setRenderState("error");
         }
@@ -49060,6 +51234,119 @@ $$`),
         textLayerTaskRef.current = null;
       };
     }, [doc, modelRevision, pageIndex, zoomMode, zoom, viewerWidth, renderNonce]);
+    (0, import_react2.useEffect)(() => startPerfObserver(), []);
+    (0, import_react2.useEffect)(() => {
+      if (!perfEnabled()) return void 0;
+      const meta = doc;
+      const binding = perfBindingRef.current;
+      if (meta === null || binding === null || perfRequestRef.current !== binding.request || renderState !== "ready" || pageModel === null || pageModel.documentId !== meta.fingerprint || pageModel.pageIndex !== pageIndex || pageModel.revision !== modelRevision || binding.pageIndex !== pageIndex || binding.sessionId !== meta.sessionId || binding.revision !== modelRevision) {
+        return void 0;
+      }
+      const marker = textLayerTrackerRef.current.read(binding, {
+        pageIndex,
+        sessionId: meta.sessionId,
+        revision: modelRevision
+      });
+      if (marker === null) return void 0;
+      const mode = marker.mode;
+      return afterNextPaint(() => {
+        if (perfBindingRef.current !== binding) return;
+        if (perfRequestRef.current !== binding.request) return;
+        if (!textLayerTrackerRef.current.isCurrentMarker(marker)) return;
+        markPerfStage(binding.request, "interactive", { page: pageIndex, reason: mode });
+      });
+    }, [doc, modelRevision, pageIndex, pageModel, renderState, textLayerTick]);
+    (0, import_react2.useEffect)(() => {
+      if (!perfEnabled()) return void 0;
+      const meta = doc;
+      const binding = perfBindingRef.current;
+      if (meta === null || binding === null || perfRequestRef.current !== binding.request || binding.sessionId !== meta.sessionId || binding.pageIndex !== pageIndex || binding.revision !== modelRevision) {
+        return void 0;
+      }
+      if (!rightOpen || rightTab !== "translation") {
+        const key = `${binding.request.id}:${binding.renderVersion}`;
+        if (railExcludedRef.current !== key) {
+          railExcludedRef.current = key;
+          recordPerfCountFor(binding.perfEpoch, "rail:disabled", 1);
+        }
+        return void 0;
+      }
+      if (railExcludedRef.current === `${binding.request.id}:${binding.renderVersion}`) {
+        return void 0;
+      }
+      if (renderState !== "ready" || pageModel === null || pageModel.documentId !== meta.fingerprint || pageModel.pageIndex !== pageIndex || pageModel.revision !== modelRevision) {
+        return void 0;
+      }
+      const rail = railReadinessRef.current;
+      if (!rail.matches({
+        requestId: binding.request.id,
+        renderVersion: binding.renderVersion,
+        pageIndex: binding.pageIndex,
+        sessionId: binding.sessionId,
+        revision: binding.revision
+      }) || rail.isLocked()) {
+        return void 0;
+      }
+      let cancelled = false;
+      const frame = window.requestAnimationFrame(() => {
+        if (cancelled) return;
+        if (perfBindingRef.current !== binding || perfRequestRef.current !== binding.request) {
+          return;
+        }
+        if (railExcludedRef.current === `${binding.request.id}:${binding.renderVersion}`) {
+          return;
+        }
+        const container = rightScrollRef.current;
+        if (container === null) return;
+        const viewport = container.getBoundingClientRect();
+        const cards = [...container.querySelectorAll("[data-pmr-preview-id]")].map((element) => ({
+          id: element.getAttribute("data-pmr-preview-id"),
+          rect: element.getBoundingClientRect()
+        }));
+        const { visible, preload } = classifyRailCards(cards, viewport, 240);
+        const locked = rail.lock(visible, preload);
+        if (!locked.locked) return;
+        recordPerfCountFor(binding.perfEpoch, "rail:visible-cards", locked.visibleCount);
+        if (locked.preloadCount > 0) {
+          recordPerfCountFor(binding.perfEpoch, "rail:preload", locked.preloadCount);
+        }
+        if (locked.preloadReadyCount > 0) {
+          recordPerfCountFor(
+            binding.perfEpoch,
+            "rail:preload-ready",
+            locked.preloadReadyCount
+          );
+        }
+        if (locked.noCards) {
+          recordPerfCountFor(
+            binding.perfEpoch,
+            locked.preloadCount > 0 ? "rail:no-visible-cards" : "rail:no-cards",
+            1
+          );
+          return;
+        }
+        if (locked.errorCount > 0) {
+          recordPerfCountFor(binding.perfEpoch, "rail:errors", locked.errorCount);
+        }
+        if (locked.complete) railMaybeComplete(binding);
+      });
+      return () => {
+        cancelled = true;
+        window.cancelAnimationFrame(frame);
+      };
+    }, [
+      doc,
+      modelRevision,
+      pageIndex,
+      pageModel,
+      railMaybeComplete,
+      renderState,
+      rightOpen,
+      rightTab,
+      sourceToken,
+      zoom,
+      zoomMode
+    ]);
     const cancelPrefetch = (0, import_react2.useCallback)(() => {
       const state = prefetchRef.current;
       state.generation += 1;
@@ -49072,6 +51359,7 @@ $$`),
       async (targetPage, controller) => {
         const meta = docRef.current;
         if (meta === null || targetPage < 0 || targetPage >= meta.numPages) return;
+        const perfEpoch = perfSessionId();
         if (targetPage !== pageIndexRef.current + 1) return;
         const stale = () => controller.signal.aborted || docRef.current !== meta;
         const library = await loadPdfJs();
@@ -49117,25 +51405,19 @@ $$`),
         const { snapshot } = await renderPdfPage(page, canvas, scale2, controller.signal, {
           snapshot: true
         });
-        if (snapshot === null) return;
-        snapshot.then((bitmap) => {
-          if (bitmap === null || bitmap === void 0) return;
-          if (docRef.current !== meta) {
-            releaseRaster({ bitmap });
-            return;
-          }
-          if (!lookaheadIsUseful(targetPage, pageIndexRef.current)) {
-            releaseRaster({ bitmap });
-            return;
-          }
-          writeRaster(meta, targetPage, {
-            bitmap,
-            bytes: bitmap.width * bitmap.height * 4,
-            ratio,
-            scale: scale2,
-            version: version2
-          });
-        }).catch(() => {
+        storeRasterSnapshot({
+          snapshot,
+          meta,
+          pageIndex: targetPage,
+          docRef,
+          perfEpoch,
+          scale: scale2,
+          ratio,
+          version: version2,
+          // The copy may outlive the turn it was made for: if the reader has gone
+          // back or jumped away, keeping this raster would evict the page they are
+          // about to read next. Drop it instead.
+          shouldKeep: () => lookaheadIsUseful(targetPage, pageIndexRef.current)
         });
       },
       [viewerWidth, zoom, zoomMode]
@@ -49213,6 +51495,10 @@ $$`),
         translationAbortRef.current?.abort();
         selectionAbortRef.current?.abort();
         searchAbortRef.current?.abort();
+        cancelPerfRequest(perfRequestRef.current);
+        perfRequestRef.current = null;
+        previewTasksRef.current?.clear();
+        previewCacheRef.current?.clear();
         const meta = docRef.current;
         docRef.current = null;
         disposeCaches(meta);
@@ -49220,6 +51506,13 @@ $$`),
         });
       };
     }, [cancelPrefetch]);
+    const startPerfAction = (0, import_react2.useCallback)((kind, page, details = {}) => {
+      const previous = perfRequestRef.current;
+      if (previous !== null) supersedePerfRequest(previous);
+      const request = beginPerfRequest(kind, { page, ...details });
+      perfRequestRef.current = request;
+      return request;
+    }, []);
     const closeDocument = (0, import_react2.useCallback)(() => {
       openTaskRef.current += 1;
       translationEpochRef.current += 1;
@@ -49230,6 +51523,8 @@ $$`),
       searchAbortRef.current?.abort();
       searchAbortRef.current = null;
       searchSeqRef.current += 1;
+      cancelPerfRequest(perfRequestRef.current);
+      perfRequestRef.current = null;
       const meta = docRef.current;
       docRef.current = null;
       setDoc(null);
@@ -49247,7 +51542,10 @@ $$`),
       setActiveEquation(null);
       setEquationSelectMode(false);
       setEquationRect(null);
-      equationImageCacheRef.current.clear();
+      previewTasksRef.current.clear();
+      previewCacheRef.current.clear();
+      recordPerfGauge("previewCacheBytes", 0);
+      setOutlineState({ status: "idle", sessionId: 0, entries: [] });
       setOpenError("");
       disposeCaches(meta);
       if (meta !== null) meta.pdf.destroy?.().catch?.(() => {
@@ -49269,9 +51567,16 @@ $$`),
         selectionAbortRef.current?.abort();
         const previous = docRef.current;
         docRef.current = null;
+        previewTasksRef.current.clear();
+        previewCacheRef.current.clear();
+        recordPerfGauge("previewCacheBytes", 0);
         disposeCaches(previous);
         if (previous !== null) previous.pdf.destroy?.().catch?.(() => {
         });
+        cancelPerfRequest(perfRequestRef.current);
+        perfRequestRef.current = null;
+        startPerfSession();
+        const perfRequest = startPerfAction("open", 0);
         setDoc(null);
         setPageModel(null);
         setPageSize(null);
@@ -49287,16 +51592,9 @@ $$`),
         setActiveEquation(null);
         setEquationSelectMode(false);
         setEquationRect(null);
-        equationImageCacheRef.current.clear();
         setOpening(true);
         try {
           const pdf = await openPdf(file, tt("pdf.passwordPrompt"));
-          if (taskId !== openTaskRef.current) {
-            await pdf.destroy?.().catch?.(() => {
-            });
-            return;
-          }
-          const outline = await resolveOutline(pdf, await pdf.getOutline().catch(() => null));
           if (taskId !== openTaskRef.current) {
             await pdf.destroy?.().catch?.(() => {
             });
@@ -49308,7 +51606,7 @@ $$`),
             name: file.name,
             fingerprint: fileFingerprint(file),
             numPages: pdf.numPages,
-            outline,
+            sessionId: documentSessionSeqRef.current += 1,
             ...createPageCaches()
           };
           const restored = readingPositionFor(
@@ -49321,17 +51619,19 @@ $$`),
           setPageIndex(restored ?? 0);
           setOpening(false);
           setRenderState("loading");
+          markPerfStage(perfRequest, "document-ready", { page: restored ?? 0 });
           notify(
             restored !== null && restored > 0 ? tt("toast.resumed", { page: restored + 1 }) : tt("toast.opened", { name: file.name })
           );
         } catch (error3) {
           if (taskId !== openTaskRef.current) return;
+          failPerfRequest(perfRequest);
           setOpening(false);
           setOpenError(error3?.message ?? tt("error.open"));
           setRenderState("idle");
         }
       },
-      [cancelPrefetch, notify, tt]
+      [cancelPrefetch, notify, startPerfAction, tt]
     );
     const pickFile = (0, import_react2.useCallback)(() => {
       fileInputRef.current?.click();
@@ -49347,9 +51647,12 @@ $$`),
     const goToPage = (0, import_react2.useCallback)(
       (next) => {
         if (pageCount === 0) return;
-        setPageIndex(clamp2(next, 0, pageCount - 1));
+        const target = clamp4(next, 0, pageCount - 1);
+        if (target === pageIndexRef.current) return;
+        startPerfAction("page", target);
+        setPageIndex(target);
       },
-      [pageCount]
+      [pageCount, startPerfAction]
     );
     const commitPageDraft = (0, import_react2.useCallback)(() => {
       const parsed = Number.parseInt(pageDraft, 10);
@@ -49363,8 +51666,9 @@ $$`),
         releaseRaster(entry);
         meta.bitmapCache?.delete?.(pageIndex);
       }
+      startPerfAction("page", pageIndex, { reason: "retry" });
       setRenderNonce((value) => value + 1);
-    }, [pageIndex]);
+    }, [pageIndex, startPerfAction]);
     const openSearch = (0, import_react2.useCallback)(() => {
       if (narrowLayout) {
         setSearchOverlayOpen(true);
@@ -49427,7 +51731,7 @@ $$`),
       runSearch("");
     }, [runSearch]);
     (0, import_react2.useEffect)(() => {
-      if (doc === null) return void 0;
+      if (doc === null || !settings.wheelPageTurn) return void 0;
       const element = viewerRef.current;
       if (element === null) return void 0;
       const onWheel = (event) => {
@@ -49447,14 +51751,42 @@ $$`),
       };
       element.addEventListener("wheel", onWheel, { passive: false });
       return () => element.removeEventListener("wheel", onWheel);
-    }, [doc, goToPage, pageCount, pageIndex]);
+    }, [doc, goToPage, pageCount, pageIndex, settings.wheelPageTurn]);
     const zoomStep = (0, import_react2.useCallback)(
       (factor) => {
+        const plan = planZoomStep(currentScale, factor);
+        if (!plan.changed) {
+          recordPerfCount("perf:unchanged", 1);
+          setZoomMode("custom");
+          setZoom(plan.scale);
+          return;
+        }
+        startPerfAction("zoom", pageIndexRef.current);
         setZoomMode("custom");
-        setZoom(clamp2(currentScale * factor, 0.35, 4));
+        setZoom(plan.scale);
       },
-      [currentScale]
+      [currentScale, startPerfAction]
     );
+    const fitView = (0, import_react2.useCallback)(() => {
+      const base2 = pageModel === null ? null : modelBaseSize(pageModel);
+      const nextScale = base2 === null ? currentScale : pageDisplayScale(base2.width, viewerWidth, "fit", zoom);
+      const plan = planFitView(currentScale, nextScale, zoomMode);
+      if (!plan.changed) {
+        recordPerfCount("perf:unchanged", 1);
+        if (plan.setFitMode) setZoomMode("fit");
+        return;
+      }
+      startPerfAction("zoom", pageIndex);
+      setZoomMode("fit");
+    }, [
+      currentScale,
+      pageIndex,
+      pageModel,
+      startPerfAction,
+      viewerWidth,
+      zoom,
+      zoomMode
+    ]);
     (0, import_react2.useEffect)(() => {
       if (doc === null) return void 0;
       const onKeyDown = (event) => {
@@ -49471,16 +51803,6 @@ $$`),
           clearTextSelection();
           return;
         }
-        if (event.key === "ArrowLeft") {
-          event.preventDefault();
-          goToPage(pageIndex - 1);
-          return;
-        }
-        if (event.key === "ArrowRight") {
-          event.preventDefault();
-          goToPage(pageIndex + 1);
-          return;
-        }
         if (event.key === "ArrowDown" || event.key === "ArrowUp") {
           event.preventDefault();
           const element = viewerRef.current;
@@ -49493,17 +51815,26 @@ $$`),
           }
           return;
         }
-        if (key === "a") {
+        if (!settings.keyboardPageTurn) return;
+        if (event.key === "ArrowLeft" || key === "a") {
           event.preventDefault();
           goToPage(pageIndex - 1);
-        } else if (key === "d") {
+        } else if (event.key === "ArrowRight" || key === "d") {
           event.preventDefault();
           goToPage(pageIndex + 1);
         }
       };
       window.addEventListener("keydown", onKeyDown);
       return () => window.removeEventListener("keydown", onKeyDown);
-    }, [clearTextSelection, doc, regionEdit, figureSelectMode, goToPage, pageIndex]);
+    }, [
+      clearTextSelection,
+      doc,
+      regionEdit,
+      figureSelectMode,
+      goToPage,
+      pageIndex,
+      settings.keyboardPageTurn
+    ]);
     (0, import_react2.useEffect)(() => {
       if (doc === null) return void 0;
       const onKeyDown = (event) => {
@@ -49644,10 +51975,10 @@ $$`),
           return next;
         });
         invalidateModel(meta, pageIndex);
-        const prefix = `${fingerprint}:${pageIndex}:`;
-        for (const key of [...equationImageCacheRef.current.keys()]) {
-          if (key.startsWith(prefix)) equationImageCacheRef.current.delete(key);
-        }
+        previewCacheRef.current.dropWhere(
+          (entry) => entry.sessionId === meta.sessionId && entry.pageIndex === pageIndex
+        );
+        recordPerfGauge("previewCacheBytes", previewCacheRef.current.stats().bytes);
         setTranslations((previous) => {
           if (!(pageIndex in previous)) return previous;
           const next = { ...previous };
@@ -49880,8 +52211,8 @@ $$`),
         const width = pageSize !== null ? pageSize.width / scale2 : 612;
         const height = pageSize !== null ? pageSize.height / scale2 : 792;
         return {
-          x: clamp2((event.clientX - rect.left) / scale2, 0, width),
-          y: clamp2((event.clientY - rect.top) / scale2, 0, height)
+          x: clamp4((event.clientX - rect.left) / scale2, 0, width),
+          y: clamp4((event.clientY - rect.top) / scale2, 0, height)
         };
       },
       [currentScale, pageSize]
@@ -50136,9 +52467,10 @@ $$`),
           return;
         }
         pendingSearchScrollRef.current = { pageIndex: page.pageIndex, rect };
+        startPerfAction("page", page.pageIndex);
         setPageIndex(page.pageIndex);
       },
-      [pageIndex, scrollToPageRect]
+      [pageIndex, scrollToPageRect, startPerfAction]
     );
     (0, import_react2.useEffect)(() => {
       const pending = pendingSearchScrollRef.current;
@@ -50186,10 +52518,11 @@ $$`),
         setFocusRequest(request);
         if (note.pageIndex !== pageIndex) {
           setActiveParagraph(null);
+          startPerfAction("page", note.pageIndex);
           setPageIndex(note.pageIndex);
         }
       },
-      [activeParagraph, clearTextSelection, pageIndex]
+      [activeParagraph, clearTextSelection, pageIndex, startPerfAction]
     );
     const applyReturnScroll = (0, import_react2.useCallback)((target) => {
       const root = viewerRef.current;
@@ -50211,9 +52544,10 @@ $$`),
       } else {
         pendingScrollRef.current = target;
         setActiveParagraph(null);
+        startPerfAction("page", target.pageIndex);
         setPageIndex(target.pageIndex);
       }
-    }, [applyReturnScroll, pageIndex, returnTarget]);
+    }, [applyReturnScroll, pageIndex, returnTarget, startPerfAction]);
     (0, import_react2.useEffect)(() => {
       const request = pendingFocusRef.current;
       if (request === null || pageModel === null || doc === null) return;
@@ -50461,7 +52795,7 @@ $$`),
     (0, import_react2.useEffect)(() => {
       if (doc === null || pageBusy || paragraphs.length === 0 || regionEdit !== null || figureSelectMode || equationSelectMode || settingsOpen || exportOpen || skillsOpen || searchOverlayOpen) return void 0;
       const onKeyDown = (event) => {
-        if (event.defaultPrevented || event.repeat || event.isComposing || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || event.key.toLowerCase() !== "t" || isEditableTarget(event.target)) return;
+        if (event.defaultPrevented || isEditableTarget(event.target) || translationKeyFromEvent(event) !== settings.translationKey) return;
         event.preventDefault();
         translateCurrentPage();
       };
@@ -50478,7 +52812,8 @@ $$`),
       exportOpen,
       skillsOpen,
       searchOverlayOpen,
-      translateCurrentPage
+      translateCurrentPage,
+      settings.translationKey
     ]);
     const retryUnit = (0, import_react2.useCallback)(
       (unit) => {
@@ -50863,7 +53198,7 @@ ${text3.slice(-5600)}` : text3;
         }
         for (const block2 of pageBlocks) {
           try {
-            const cropBox = block2.type === "figure" ? block2.bbox : block2.imageBbox ?? block2.bbox;
+            const cropBox = regionCropBox(block2);
             const result = await renderEquationCrop(pdfPage, cropBox, {
               displayWidth: Math.min(
                 1400,
@@ -51219,9 +53554,9 @@ ${body}
         const move = (moveEvent) => {
           const delta = moveEvent.clientX - startX;
           if (side === "rail") {
-            updateSettings({ railWidth: clamp2(startWidth + delta, 160, 380) });
+            updateSettings({ railWidth: clamp4(startWidth + delta, 160, 380) });
           } else {
-            updateSettings({ translationWidth: clamp2(startWidth - delta, 300, 640) });
+            updateSettings({ translationWidth: clamp4(startWidth - delta, 300, 640) });
           }
         };
         const stop = () => {
@@ -51248,7 +53583,7 @@ ${body}
     const changeFontSize = (0, import_react2.useCallback)(
       (delta) => {
         updateSettings({
-          readingFontSize: clamp2(settings.readingFontSize + delta, 13, 22)
+          readingFontSize: clamp4(settings.readingFontSize + delta, 13, 22)
         });
       },
       [settings.readingFontSize, updateSettings]
@@ -51393,7 +53728,7 @@ ${body}
                       type: "button",
                       className: "pmr-btn",
                       style: { height: 26, padding: "0 6px", fontSize: 10.5, fontVariantNumeric: "tabular-nums" },
-                      onClick: () => setZoomMode("fit"),
+                      onClick: fitView,
                       title: tt("action.fit"),
                       children: [
                         Math.round(currentScale * 100),
@@ -51431,8 +53766,8 @@ ${body}
                     type: "button",
                     className: "pmr-btn pmr-btn-primary",
                     onClick: translateCurrentPage,
-                    "aria-keyshortcuts": "T",
-                    title: `${hasPageTranslation ? tt("action.retranslatePage") : tt("action.translatePage")} (T)`,
+                    "aria-keyshortcuts": settings.translationKey,
+                    title: `${hasPageTranslation ? tt("action.retranslatePage") : tt("action.translatePage")} (${settings.translationKey})`,
                     disabled: paragraphs.length === 0 || pageBusy || progress?.running,
                     children: [
                       pageBusy ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-spinner" }) : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(Icon, { name: "languages", size: 14 }),
@@ -51612,7 +53947,7 @@ ${body}
                         onClear: clearSearch,
                         onJump: jumpToSearchHit
                       }
-                    ) : railTab === "outline" ? doc.outline.length > 0 ? doc.outline.map((entry) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
+                    ) : railTab === "outline" ? outlineState.status === "loading" || outlineState.sessionId !== doc.sessionId ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-empty-note", children: tt("rail.loadingOutline") }) : outlineState.status === "error" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-empty-note", children: tt("rail.outlineFailed") }) : outlineState.entries.length > 0 ? outlineState.entries.map((entry) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
                       "button",
                       {
                         type: "button",
@@ -51636,7 +53971,7 @@ ${body}
                         label: tt("rail.page", { page: index + 1 }),
                         active: index === pageIndex,
                         width: Math.round(
-                          clamp2((settings.railWidth - 34) / 2, 78, 168) * Math.min(window.devicePixelRatio || 1, 2)
+                          clamp4((settings.railWidth - 34) / 2, 78, 168) * Math.min(window.devicePixelRatio || 1, 2)
                         ),
                         cacheKey: `${doc.fingerprint}:${index + 1}`,
                         onClick: () => goToPage(index)
@@ -51687,165 +54022,201 @@ ${body}
               )
             ] }),
             /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("main", { className: "pmr-viewer", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-viewer-scroll", ref: viewerRef, children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-stage", children: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
-                "div",
-                {
-                  className: "pmr-page",
-                  style: pageSize !== null ? { width: pageSize.width, height: pageSize.height } : { width: 620, height: 800 },
-                  children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("canvas", { ref: canvasRef, className: "pmr-canvas" }),
-                    /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-highlights", "aria-hidden": "true", children: renderState !== "ready" ? null : /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-                      noteLines.map((line, index) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-                        "div",
-                        {
-                          className: "pmr-hl pmr-note-hl",
-                          style: {
-                            left: line.x * currentScale,
-                            top: line.top * currentScale,
-                            width: line.width * currentScale,
-                            height: line.height * currentScale
-                          }
-                        },
-                        `note-${line.id}-${index}`
-                      )),
-                      activeLines.map((line) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-                        "div",
-                        {
-                          className: "pmr-hl",
-                          style: {
-                            left: line.x * currentScale,
-                            top: line.top * currentScale,
-                            width: line.width * currentScale,
-                            height: line.height * currentScale
-                          }
-                        },
-                        line.id
-                      )),
-                      searchHighlight !== null && searchHighlight.pageIndex === pageIndex && searchHighlight.rects.flatMap(
-                        (rects, hitIndex) => rects.map((rect, rectIndex) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-                          "div",
-                          {
-                            className: `pmr-hl pmr-search-hl ${hitIndex === searchHighlight.focus ? "is-current" : ""}`,
-                            style: {
-                              left: rect.x * currentScale,
-                              top: rect.top * currentScale,
-                              width: rect.width * currentScale,
-                              height: rect.height * currentScale
-                            }
-                          },
-                          `search-${hitIndex}-${rectIndex}`
-                        ))
-                      ),
-                      activeOverlayBlock !== void 0 && regionEdit === null && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-                        "div",
-                        {
-                          className: "pmr-hl pmr-eq-hl",
-                          style: {
-                            left: activeOverlayBlock.bbox[0] * currentScale,
-                            top: activeOverlayBlock.bbox[1] * currentScale,
-                            width: (activeOverlayBlock.bbox[2] - activeOverlayBlock.bbox[0]) * currentScale,
-                            height: (activeOverlayBlock.bbox[3] - activeOverlayBlock.bbox[1]) * currentScale
-                          }
-                        }
-                      )
-                    ] }) }),
-                    /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-                      "div",
-                      {
-                        className: "pmr-textlayer",
-                        ref: textLayerRef,
-                        onMouseUp: handleTextMouseUp,
-                        onClick: handleTextClick
-                      },
-                      textLayerKey
-                    ),
-                    equationSelectMode && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-                      "div",
-                      {
-                        className: "pmr-eq-selector",
-                        onPointerDown: onEquationPointerDown,
-                        onPointerMove: onEquationPointerMove,
-                        onPointerUp: onEquationPointerUp,
-                        onPointerCancel: () => {
-                          equationDragRef.current = null;
-                          setEquationRect(null);
-                        },
-                        children: equationRect !== null && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-                          "div",
-                          {
-                            className: "pmr-eq-box",
-                            style: {
-                              left: Math.min(equationRect.x0, equationRect.x1) * currentScale,
-                              top: Math.min(equationRect.y0, equationRect.y1) * currentScale,
-                              width: Math.abs(equationRect.x1 - equationRect.x0) * currentScale,
-                              height: Math.abs(equationRect.y1 - equationRect.y0) * currentScale
-                            }
-                          }
-                        )
-                      }
-                    ),
-                    figureSelectMode && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-                      "div",
-                      {
-                        className: "pmr-eq-selector",
-                        onPointerDown: onFigurePointerDown,
-                        onPointerMove: onFigurePointerMove,
-                        onPointerUp: onFigurePointerUp,
-                        onPointerCancel: () => {
-                          figureDragRef.current = null;
-                          setFigureRect(null);
-                        },
-                        children: figureRect !== null && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-                          "div",
-                          {
-                            className: "pmr-eq-box",
-                            style: {
-                              left: Math.min(figureRect.x0, figureRect.x1) * currentScale,
-                              top: Math.min(figureRect.y0, figureRect.y1) * currentScale,
-                              width: Math.abs(figureRect.x1 - figureRect.x0) * currentScale,
-                              height: Math.abs(figureRect.y1 - figureRect.y0) * currentScale
-                            }
-                          }
-                        )
-                      }
-                    ),
-                    regionEdit !== null && pageSize !== null && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-                      RegionBoundsEditor,
-                      {
-                        tt,
-                        box: regionEdit.box,
-                        scale: currentScale,
-                        pageWidth: pageSize.width / currentScale,
-                        pageHeight: pageSize.height / currentScale,
-                        kind: regionEdit.block.type,
-                        viewerRef,
-                        autoScroll: autoScrollViewer,
-                        onSave: saveRegionEdit,
-                        onCancel: () => setRegionEdit(null)
-                      },
-                      regionEdit.block.id
-                    ),
-                    renderState === "loading" && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-page-loading", children: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { style: { display: "inline-flex", alignItems: "center", gap: 7 }, children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-spinner" }),
-                      tt("status.rendering")
-                    ] }) }),
-                    renderState === "error" && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-page-loading", style: { background: "rgba(255,255,255,.92)" }, children: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { style: { textAlign: "center", maxWidth: 320, padding: 18 }, children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { style: { color: "var(--dsw-alias-state-error-primary)", fontWeight: 600 }, children: tt("error.render") }),
-                      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { style: { marginTop: 6, fontSize: 11, color: "#475569" }, children: renderError3 }),
-                      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "pmr-viewer-scroll", ref: viewerRef, children: [
+                settings.edgePageTurn && pageSize !== null && !figureSelectMode && !equationSelectMode && regionEdit === null && /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
+                  "div",
+                  {
+                    className: "pmr-page-turns",
+                    style: {
+                      maxWidth: pageSize.width,
+                      top: `min(50%, ${22 + pageSize.height / 2}px)`
+                    },
+                    children: [
+                      pageIndex > 0 && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                         "button",
                         {
                           type: "button",
-                          className: "pmr-btn pmr-btn-ghost",
-                          style: { marginTop: 10 },
-                          onClick: retryRender,
-                          children: tt("action.retry")
+                          className: "pmr-page-turn pmr-page-prev",
+                          "aria-label": tt("action.prev"),
+                          title: tt("action.prev"),
+                          onClick: () => goToPage(pageIndex - 1),
+                          children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(Icon, { name: "left", size: 64, strokeWidth: 1.3 })
+                        }
+                      ),
+                      pageIndex < pageCount - 1 && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                        "button",
+                        {
+                          type: "button",
+                          className: "pmr-page-turn pmr-page-next",
+                          "aria-label": tt("action.next"),
+                          title: tt("action.next"),
+                          onClick: () => goToPage(pageIndex + 1),
+                          children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(Icon, { name: "right", size: 64, strokeWidth: 1.3 })
                         }
                       )
-                    ] }) })
-                  ]
-                }
-              ) }) }),
+                    ]
+                  }
+                ),
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-stage", children: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
+                  "div",
+                  {
+                    className: "pmr-page",
+                    style: pageSize !== null ? { width: pageSize.width, height: pageSize.height } : { width: 620, height: 800 },
+                    children: [
+                      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("canvas", { ref: canvasRef, className: "pmr-canvas" }),
+                      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-highlights", "aria-hidden": "true", children: renderState !== "ready" ? null : /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+                        noteLines.map((line, index) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                          "div",
+                          {
+                            className: "pmr-hl pmr-note-hl",
+                            style: {
+                              left: line.x * currentScale,
+                              top: line.top * currentScale,
+                              width: line.width * currentScale,
+                              height: line.height * currentScale
+                            }
+                          },
+                          `note-${line.id}-${index}`
+                        )),
+                        activeLines.map((line) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                          "div",
+                          {
+                            className: "pmr-hl",
+                            style: {
+                              left: line.x * currentScale,
+                              top: line.top * currentScale,
+                              width: line.width * currentScale,
+                              height: line.height * currentScale
+                            }
+                          },
+                          line.id
+                        )),
+                        searchHighlight !== null && searchHighlight.pageIndex === pageIndex && searchHighlight.rects.flatMap(
+                          (rects, hitIndex) => rects.map((rect, rectIndex) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                            "div",
+                            {
+                              className: `pmr-hl pmr-search-hl ${hitIndex === searchHighlight.focus ? "is-current" : ""}`,
+                              style: {
+                                left: rect.x * currentScale,
+                                top: rect.top * currentScale,
+                                width: rect.width * currentScale,
+                                height: rect.height * currentScale
+                              }
+                            },
+                            `search-${hitIndex}-${rectIndex}`
+                          ))
+                        ),
+                        activeOverlayBlock !== void 0 && regionEdit === null && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                          "div",
+                          {
+                            className: "pmr-hl pmr-eq-hl",
+                            style: {
+                              left: activeOverlayBlock.bbox[0] * currentScale,
+                              top: activeOverlayBlock.bbox[1] * currentScale,
+                              width: (activeOverlayBlock.bbox[2] - activeOverlayBlock.bbox[0]) * currentScale,
+                              height: (activeOverlayBlock.bbox[3] - activeOverlayBlock.bbox[1]) * currentScale
+                            }
+                          }
+                        )
+                      ] }) }),
+                      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                        "div",
+                        {
+                          className: "pmr-textlayer",
+                          ref: textLayerRef,
+                          onMouseUp: handleTextMouseUp,
+                          onClick: handleTextClick
+                        },
+                        textLayerKey
+                      ),
+                      equationSelectMode && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                        "div",
+                        {
+                          className: "pmr-eq-selector",
+                          onPointerDown: onEquationPointerDown,
+                          onPointerMove: onEquationPointerMove,
+                          onPointerUp: onEquationPointerUp,
+                          onPointerCancel: () => {
+                            equationDragRef.current = null;
+                            setEquationRect(null);
+                          },
+                          children: equationRect !== null && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                            "div",
+                            {
+                              className: "pmr-eq-box",
+                              style: {
+                                left: Math.min(equationRect.x0, equationRect.x1) * currentScale,
+                                top: Math.min(equationRect.y0, equationRect.y1) * currentScale,
+                                width: Math.abs(equationRect.x1 - equationRect.x0) * currentScale,
+                                height: Math.abs(equationRect.y1 - equationRect.y0) * currentScale
+                              }
+                            }
+                          )
+                        }
+                      ),
+                      figureSelectMode && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                        "div",
+                        {
+                          className: "pmr-eq-selector",
+                          onPointerDown: onFigurePointerDown,
+                          onPointerMove: onFigurePointerMove,
+                          onPointerUp: onFigurePointerUp,
+                          onPointerCancel: () => {
+                            figureDragRef.current = null;
+                            setFigureRect(null);
+                          },
+                          children: figureRect !== null && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                            "div",
+                            {
+                              className: "pmr-eq-box",
+                              style: {
+                                left: Math.min(figureRect.x0, figureRect.x1) * currentScale,
+                                top: Math.min(figureRect.y0, figureRect.y1) * currentScale,
+                                width: Math.abs(figureRect.x1 - figureRect.x0) * currentScale,
+                                height: Math.abs(figureRect.y1 - figureRect.y0) * currentScale
+                              }
+                            }
+                          )
+                        }
+                      ),
+                      regionEdit !== null && pageSize !== null && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                        RegionBoundsEditor,
+                        {
+                          tt,
+                          box: regionEdit.box,
+                          scale: currentScale,
+                          pageWidth: pageSize.width / currentScale,
+                          pageHeight: pageSize.height / currentScale,
+                          kind: regionEdit.block.type,
+                          viewerRef,
+                          autoScroll: autoScrollViewer,
+                          onSave: saveRegionEdit,
+                          onCancel: () => setRegionEdit(null)
+                        },
+                        regionEdit.block.id
+                      ),
+                      renderState === "loading" && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-page-loading", children: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { style: { display: "inline-flex", alignItems: "center", gap: 7 }, children: [
+                        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-spinner" }),
+                        tt("status.rendering")
+                      ] }) }),
+                      renderState === "error" && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "pmr-page-loading", style: { background: "rgba(255,255,255,.92)" }, children: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { style: { textAlign: "center", maxWidth: 320, padding: 18 }, children: [
+                        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { style: { color: "var(--dsw-alias-state-error-primary)", fontWeight: 600 }, children: tt("error.render") }),
+                        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { style: { marginTop: 6, fontSize: 11, color: "#475569" }, children: renderError3 }),
+                        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                          "button",
+                          {
+                            type: "button",
+                            className: "pmr-btn pmr-btn-ghost",
+                            style: { marginTop: 10 },
+                            onClick: retryRender,
+                            children: tt("action.retry")
+                          }
+                        )
+                      ] }) })
+                    ]
+                  }
+                ) })
+              ] }),
               !leftOpen && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                 "button",
                 {
@@ -52052,7 +54423,7 @@ ${body}
                       ] })
                     ] }),
                     rightTab === "translation" && /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "pmr-tr-scroll", "data-mode": viewMode, children: [
+                      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "pmr-tr-scroll", "data-mode": viewMode, ref: rightScrollRef, children: [
                         progress?.running && /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "pmr-tr-hint", style: { marginTop: 0, marginBottom: 8 }, children: [
                           /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-spinner" }),
                           tt("progress.page", {
@@ -52090,9 +54461,9 @@ ${body}
                             ] }),
                             /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { type: "button", className: "pmr-btn pmr-btn-ghost", onClick: translateCurrentPage, children: tt("action.retry") })
                           ] }),
-                          (waitingForTranslation ? readingBlocks.filter(
+                          (waitingForTranslation ? railBlocks.filter(
                             (block2) => block2.type === "equation" || block2.type === "figure"
-                          ) : readingBlocks).map((block2) => {
+                          ) : railBlocks).map((block2) => {
                             if (block2.type === "equation") {
                               return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                                 EquationBlock,
@@ -52101,9 +54472,15 @@ ${body}
                                   equation: block2,
                                   pdf: doc.pdf,
                                   documentName: doc.name,
-                                  fingerprint: docFingerprint,
+                                  documentId: doc.fingerprint,
+                                  sessionId: doc.sessionId,
                                   pageIndex,
-                                  cache: equationImageCacheRef,
+                                  pageWidth: pageModel.pageWidth,
+                                  pageHeight: pageModel.pageHeight,
+                                  previewCache: previewCacheRef.current,
+                                  previewTasks: previewTasksRef.current,
+                                  sourceCanvasRef: canvasRef,
+                                  sourceToken,
                                   cacheVersion: modelRevision,
                                   active: activeEquation === block2.id,
                                   onLocate: focusEquation,
@@ -52111,6 +54488,10 @@ ${body}
                                   onAdjust: beginRegionEdit,
                                   onCopy: copyText,
                                   onNotify: notify,
+                                  onPreviewReady: handlePreviewReady,
+                                  onPreviewUpgrade: handlePreviewUpgrade,
+                                  onPreviewError: handlePreviewError,
+                                  onPresence: handlePreviewPresence,
                                   saveOrdinal: saveOrdinals.get(block2.id) ?? 0
                                 },
                                 block2.id
@@ -52124,9 +54505,15 @@ ${body}
                                   figure: block2,
                                   pdf: doc.pdf,
                                   documentName: doc.name,
-                                  fingerprint: docFingerprint,
+                                  documentId: doc.fingerprint,
+                                  sessionId: doc.sessionId,
                                   pageIndex,
-                                  cache: equationImageCacheRef,
+                                  pageWidth: pageModel.pageWidth,
+                                  pageHeight: pageModel.pageHeight,
+                                  previewCache: previewCacheRef.current,
+                                  previewTasks: previewTasksRef.current,
+                                  sourceCanvasRef: canvasRef,
+                                  sourceToken,
                                   cacheVersion: modelRevision,
                                   active: activeEquation === block2.id,
                                   onLocate: focusEquation,
@@ -52135,6 +54522,10 @@ ${body}
                                   onRestore: restoreFigure,
                                   onCopy: copyText,
                                   onNotify: notify,
+                                  onPreviewReady: handlePreviewReady,
+                                  onPreviewUpgrade: handlePreviewUpgrade,
+                                  onPreviewError: handlePreviewError,
+                                  onPresence: handlePreviewPresence,
                                   saveOrdinal: saveOrdinals.get(block2.id) ?? 0
                                 },
                                 block2.id
@@ -52587,7 +54978,10 @@ ${body}
             /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-foot-spacer" }),
             doc !== null && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-foot-item", children: tt("status.page", { page: pageIndex + 1, total: pageCount }) }),
             doc !== null && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-foot-item", children: tt("status.zoom", { percent: Math.round(currentScale * 100) }) }),
-            doc !== null && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-foot-item", children: tt("status.shortcuts") }),
+            doc !== null && /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "pmr-foot-item", children: [
+              settings.keyboardPageTurn && tt("status.pageKeys"),
+              tt("status.shortcuts", { key: settings.translationKey })
+            ] }),
             /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "pmr-foot-item", children: doc !== null ? "PDF.js \xB7 local" : "PDFMathTranslate-inspired" })
           ] }),
           settingsOpen && /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [

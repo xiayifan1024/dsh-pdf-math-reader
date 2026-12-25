@@ -8,6 +8,7 @@ import {
   disposeCaches,
   invalidateModel,
   lookaheadIsUseful,
+  peekText,
   rasterFitsBudget,
   readFigures,
   readModel,
@@ -67,6 +68,19 @@ test('text and figure caches use their own bounds', () => {
   assert.deepEqual(readFigures(doc, 0), [{ bbox: [0, 0, 1, 1] }])
   assert.equal(doc.textCache.size, 1)
   assert.equal(doc.figureCache.size, 1)
+})
+
+test('a background scan can peek at text without promoting or writing scan pages', () => {
+  const doc = documentStub()
+  for (let page = 0; page < 12; page += 1) {
+    writeText(doc, page, { items: [{ str: `page ${page}` }] })
+  }
+  // Page 0 is the oldest LRU entry. A non-promoting peek keeps it eligible
+  // for eviction, while a normal read would have made page 1 the oldest.
+  assert.deepEqual(peekText(doc, 0), { items: [{ str: 'page 0' }] })
+  writeText(doc, 12, { items: [{ str: 'page 12' }] })
+  assert.equal(peekText(doc, 0), undefined)
+  assert.deepEqual(readText(doc, 1), { items: [{ str: 'page 1' }] })
 })
 
 test('a correction drops the model but keeps text, figures and the raster', () => {

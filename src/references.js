@@ -297,12 +297,24 @@ export function pageLines(atoms, pageWidth) {
   return [...left, ...right]
 }
 
-async function pageLinesFor(pdf, library, pageIndex, signal) {
-  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+function abortError() {
+  return new DOMException('Aborted', 'AbortError')
+}
+
+/**
+ * Read one page's visual lines. `options.readPageText(pageIndex, page, signal)`
+ * can reuse the reader's shared, in-flight-aware text extraction instead of
+ * calling `getTextContent` on the PDF.js worker a second time.
+ */
+export async function pageLinesFor(pdf, library, pageIndex, signal, options = {}) {
+  if (signal?.aborted) throw abortError()
   const page = await pdf.getPage(pageIndex + 1)
+  if (signal?.aborted) throw abortError()
   const viewport = page.getViewport({ scale: 1 })
-  const textContent = await page.getTextContent({ includeMarkedContent: false })
-  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+  const textContent = typeof options.readPageText === 'function'
+    ? await options.readPageText(pageIndex, page, signal)
+    : await page.getTextContent({ includeMarkedContent: false })
+  if (signal?.aborted) throw abortError()
   const lines = pageLines(buildAtoms(library, textContent, viewport), viewport.width)
   return {
     pageIndex,
@@ -313,6 +325,36 @@ async function pageLinesFor(pdf, library, pageIndex, signal) {
       lines: [line],
     })),
   }
+}
+
+function createPageLineReader(pdf, library, options) {
+  const cache = new Map()
+  const readLines = function readLines(pageIndex, signal) {
+    if (signal?.aborted) return Promise.reject(abortError())
+    const cached = cache.get(pageIndex)
+    if (cached !== undefined) return cached
+    const promise = Promise.resolve().then(() => {
+      if (typeof options.readPageLines === 'function') {
+        return options.readPageLines(pageIndex, signal)
+      }
+      return pageLinesFor(pdf, library, pageIndex, signal, options)
+    })
+    cache.set(pageIndex, promise)
+    promise.catch(() => {
+      if (cache.get(pageIndex) === promise) cache.delete(pageIndex)
+    })
+    return promise
+  }
+  readLines.hasCached = (pageIndex) => cache.has(pageIndex)
+  return readLines
+}
+
+async function waitForPage(beforePage, pageIndex, signal) {
+  if (signal?.aborted) return false
+  if (typeof beforePage === 'function') {
+    await beforePage(pageIndex, signal)
+  }
+  return signal?.aborted !== true
 }
 
 function pushEntry(entries, current) {
@@ -495,11 +537,13 @@ export function parseReferenceEntries(pages, headingPage, firstRest, startIndex,
   return entries
 }
 
-async function readFollowingPages(pdf, library, start, end, signal, style = 'numbered') {
+async function readFollowingPages(readLines, start, end, signal, style, beforePage) {
   const pages = []
   for (let pageIndex = start; pageIndex <= end; pageIndex += 1) {
-    if (signal?.aborted) break
-    const model = await pageLinesFor(pdf, library, pageIndex, signal)
+    if (!readLines.hasCached?.(pageIndex) && !(await waitForPage(beforePage, pageIndex, signal))) {
+      break
+    }
+    const model = await readLines(pageIndex, signal)
     const first = model.paragraphs.find(
       (paragraph) =>
         normalize(paragraph.text) !== '' && !PAGE_NUMBER.test(normalize(paragraph.text)),
@@ -540,6 +584,8 @@ export async function extractReferences(pdf, outline, options = {}) {
   const numPages = Number.isInteger(pdf.numPages) ? pdf.numPages : 0
   if (numPages === 0) return null
   const scanned = referenceScanPages(numPages, outline)
+  const beforePage = options.beforePage
+  const readLines = createPageLineReader(pdf, library, options)
 
   // Without an outline, search backwards from the last page so a long document's
   // final pages are always covered by the scan budget. A repeated "References"
@@ -547,8 +593,8 @@ export async function extractReferences(pdf, outline, options = {}) {
   // earliest heading of a contiguous list.
   const candidates = []
   for (const pageIndex of scanned) {
-    if (signal?.aborted) return null
-    const model = await pageLinesFor(pdf, library, pageIndex, signal)
+    if (!(await waitForPage(beforePage, pageIndex, signal))) return null
+    const model = await readLines(pageIndex, signal)
     for (let index = 0; index < model.paragraphs.length; index += 1) {
       const heading = referenceHeading(model.paragraphs[index].text)
       if (heading !== null) candidates.push({ pageIndex, index, heading, model })
@@ -561,12 +607,12 @@ export async function extractReferences(pdf, outline, options = {}) {
     if (signal?.aborted) return null
     const style = detectReferenceStyle(candidate.model.paragraphs, candidate.index)
     const following = await readFollowingPages(
-      pdf,
-      library,
+      readLines,
       candidate.pageIndex + 1,
       Math.min(numPages - 1, candidate.pageIndex + MAX_SCAN_PAGES),
       signal,
       style,
+      beforePage,
     )
     const entries = parseReferenceEntries(
       [candidate.model, ...following],
